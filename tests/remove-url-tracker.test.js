@@ -202,6 +202,22 @@ test('Given Indiegogo gfmct，When 清理網址，Then 本地移除並保留功�
   }
 });
 
+test('Kickstarter 專案連結移除廣告參數，保留其他查詢內容且不影響其他網域', () => {
+  const base = 'https://www.kickstarter.com/projects/futuriztatech/hydra-led-140w-the-smart-cable-that-charges-two-laptops';
+  const query = 'ja=z2aimakj&campaign_id=120251103991040419&ad_id=120251105560210419';
+  const env = createUrlEnvironment(`${base}?${query}`, { allowRequests: true });
+  assert.equal(env.href(), base);
+  assert.deepEqual(env.requestedSources(), []);
+
+  env.pageUrlChange(`${base}?q=a%20b&${query}&q=c%2Fd&ad_id=second#rewards`);
+  assert.equal(env.href(), `${base}?q=a%20b&q=c%2Fd#rewards`);
+  assert.equal(createUrlEnvironment(`https://kickstarter.com/?${query}`).href(), 'https://kickstarter.com/');
+  for (const host of ['example.com', 'notkickstarter.com', 'kickstarter.com.example.com']) {
+    const url = `https://${host}/?${query}`;
+    assert.equal(createUrlEnvironment(url).href(), url);
+  }
+});
+
 test('Given userscript metadata，When Tampermonkey 判斷注入與來源權限，Then 禁止子 frame 並只連線三個 JSON 來源', () => {
   const source = readUserScript('remove-url-tracker.user.js');
   assert.match(source, /^\/\/ @noframes\s*$/m);
