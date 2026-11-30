@@ -518,6 +518,39 @@ test('Given trackid 也可能是功能參數，When 比對 Bilibili 網域邊界
   }
 });
 
+test('Amazon 商品網址沒有 query 時仍移除路徑尾端的 ref，保留語系且不載入遠端規則', () => {
+  const product = 'https://www.amazon.de/-/en/gp/product/B0CVSBHNQP';
+  const env = createUrlEnvironment(`${product}/ref=sw_img_1`);
+  assert.equal(env.href(), product);
+  assert.deepEqual(env.gmGetKeys(), ['remoteRulesMigrationVersion']);
+
+  env.pageUrlChange(`${product}/ref=sw_img_2?tag=affiliate#reviews`);
+  assert.equal(env.href(), `${product}#reviews`);
+  assert.deepEqual(env.gmGetKeys(), ['remoteRulesMigrationVersion']);
+});
+
+test('Amazon 商品路徑與 query 一起清理時，遠端規則仍比對原網址，商品選項保留原始編碼與順序', () => {
+  const product = 'https://www.amazon.co.jp/Camera/dp/B0CVSBHNQP';
+  const env = createUrlEnvironment(`${product}/ref=sw_img_1?tag=affiliate&variant=a%20b&campaign=1&variant=%2F#details`, {
+    cachedSources: { brave: JSON.stringify([{ include: ['*://www.amazon.co.jp/*/ref=*'], params: ['campaign'] }]) },
+  });
+  assert.equal(env.href(), `${product}?variant=a%20b&variant=%2F#details`);
+  assert.equal(env.replaceAttempts(), 1);
+});
+
+test('其他網域、非商品頁與不在路徑尾端的 ref 保持不變', () => {
+  for (const url of [
+    'https://www.amazon.de.example.com/gp/product/B0CVSBHNQP/ref=sw_img_1',
+    'https://notamazon.de/dp/B0CVSBHNQP/ref=sw_img_1',
+    'https://www.amazon.de/-/en/help/ref=sw_img_1',
+    'https://www.amazon.de/dp/not-an-asin/ref=sw_img_1',
+    'https://www.amazon.de/dp/B0CVSBHNQP/ref=sw_img_1/details',
+    'https://www.amazon.de/dp/B0CVSBHNQP?next=/ref=sw_img_1#/ref=sw_img_1',
+  ]) {
+    assert.equal(createUrlEnvironment(url).href(), url);
+  }
+});
+
 test('Given Amazon 與淘寶追蹤參數，When 在對應站點清理，Then 站點參數被移除且商品狀態保留', () => {
   const amazon = createUrlEnvironment(
     'https://www.amazon.co.jp/dp/B0H17FSSHV?ufe=layout&tag=affiliate&psc=1&item=kept',

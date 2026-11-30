@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         移除 URL 追蹤
 // @namespace    https://chris.taipei
-// @version      0.4.15
+// @version      0.4.16
 // @description  自動移除網址中的追蹤參數，簡化分享連結並保護隱私
 // @author       chris1004tw
 // @match        *://*/*
@@ -101,6 +101,9 @@
         }
     ];
 
+    const AMAZON_HOSTNAME = /^(?:[a-z0-9-]+\.)*amazon\.(?:(?:com|co)\.)?[a-z]{2}$|^(?:[a-z0-9-]+\.)*amazon\.com$/i;
+    const AMAZON_PRODUCT_REF_PATH = /^((?:\/-\/[a-z]{2})?\/(?:gp\/product|(?:[^/]+\/)?dp)\/[A-Z0-9]{10})\/ref=[\w-]+\/?$/;
+
     // 特定網域只保留可能承載功能狀態的歧義參數；hostnamePattern 必須錨定結尾以排除 lookalike。
     /** @type {SiteRule[]} */
     const SITE_RULES = [
@@ -143,7 +146,7 @@
             params: new Set(['trackid'])
         },
         {
-            hostnamePattern: /^(?:[a-z0-9-]+\.)*amazon\.(?:(?:com|co)\.)?[a-z]{2}$|^(?:[a-z0-9-]+\.)*amazon\.com$/i,
+            hostnamePattern: AMAZON_HOSTNAME,
             params: new Set(['tag', 'psc', 'ufe', 'linkCode', 'linkId', 'camp', 'creative'])
         },
         {
@@ -436,46 +439,57 @@
     }
 
     /**
-     * 清除網址中的本地、ClearURLs、Brave 與 Firefox 追蹤參數。
+     * 依本地與遠端規則就地清理 query，保留未移除片段的原始編碼。
      *
-     * @param {string} url 要清理的絕對網址。
-     * @param {URL | null} [parsedUrl=null] 呼叫端已解析的同一網址，避免重複建立 URL。
-     * @param {LocalCleaningContext | null} [localContext=null] 呼叫端已建立的本地規則 context。
-     * @returns {string | null} 有變更時回傳清理後網址；無變更或解析失敗時回傳 null。
+     * @param {URL} urlObj 含 query 且路徑尚未清理的網址。
+     * @returns {void}
      */
-    function cleanURL(url, parsedUrl = null, localContext = null) {
-        try {
-            const urlObj = parsedUrl || new URL(url);
-            if (SKIP_HOSTS.has(urlObj.hostname) || SKIP_PROTOCOLS.has(urlObj.protocol)) return null;
-            if (!urlObj.search || urlObj.search === '?') return null;
-
-            const originalHref = urlObj.href;
-            const context = localContext || createLocalCleaningContext(urlObj);
-            const matchedStrings = new Set();
-            const matchedRegexes = [];
-
-            // 所有 provider 都以尚未刪除參數的網址判斷 scope，避免處理順序改變規則結果。
-            for (const provider of remoteRules) {
-                if (!provider.pattern.test(originalHref)) continue;
-                if (provider.exceptions.some(exception => exception.test(originalHref))) continue;
-                for (const name of provider.stringRules) matchedStrings.add(name);
-                matchedRegexes.push(...provider.regexRules);
-            }
-
-            const keptPairs = [];
-            for (const pair of context.pairs) {
-                if (isLocalRemoval(pair, context)) continue;
-                const remoteRemoval = matchedStrings.has(pair.name) ||
-                    matchedRegexes.some(pattern => pattern.test(pair.name));
-                if (!remoteRemoval) keptPairs.push(pair.raw);
-            }
-
-            if (keptPairs.length === context.pairs.length) return null;
-            urlObj.search = keptPairs.length > 0 ? `?${keptPairs.join('&')}` : '';
-            return urlObj.href;
-        } catch {
-            return null;
+    function cleanQuery(urlObj) {
+        const context = createLocalCleaningContext(urlObj);
+        if (context.pairs.every(pair => isLocalRemoval(pair, context))) {
+            urlObj.search = '';
+            return;
         }
+
+        initializeRemoteRuleSourcesOnce();
+        const originalHref = urlObj.href;
+        const matchedStrings = new Set();
+        const matchedRegexes = [];
+        for (const provider of remoteRules) {
+            if (!provider.pattern.test(originalHref)) continue;
+            if (provider.exceptions.some(exception => exception.test(originalHref))) continue;
+            for (const name of provider.stringRules) matchedStrings.add(name);
+            matchedRegexes.push(...provider.regexRules);
+        }
+
+        const keptPairs = [];
+        for (const pair of context.pairs) {
+            if (isLocalRemoval(pair, context)) continue;
+            const remoteRemoval = matchedStrings.has(pair.name) ||
+                matchedRegexes.some(pattern => pattern.test(pair.name));
+            if (!remoteRemoval) keptPairs.push(pair.raw);
+        }
+        if (keptPairs.length !== context.pairs.length) {
+            urlObj.search = keptPairs.length > 0 ? `?${keptPairs.join('&')}` : '';
+        }
+    }
+
+    /**
+     * 先用原始網址判斷 query 規則，再移除 Amazon 商品路徑末端的來源標記。
+     *
+     * @param {URL} urlObj 已解析的目前網址。
+     * @returns {string | null} 有變更時回傳新網址，否則回傳 null。
+     */
+    function cleanURL(urlObj) {
+        if (SKIP_HOSTS.has(urlObj.hostname) || SKIP_PROTOCOLS.has(urlObj.protocol)) return null;
+        const originalHref = urlObj.href;
+        if (urlObj.search) cleanQuery(urlObj);
+        if (AMAZON_HOSTNAME.test(urlObj.hostname)) {
+            const path = urlObj.pathname;
+            const cleanPath = path.replace(AMAZON_PRODUCT_REF_PATH, '$1');
+            if (cleanPath !== path) urlObj.pathname = cleanPath;
+        }
+        return urlObj.href !== originalHref ? urlObj.href : null;
     }
 
     /**
@@ -615,26 +629,8 @@
                 return;
             }
 
-            const hasProcessableQuery = !SKIP_HOSTS.has(urlObj.hostname) &&
-                !SKIP_PROTOCOLS.has(urlObj.protocol) && Boolean(urlObj.search && urlObj.search !== '?');
-            if (!hasProcessableQuery) {
-                lastProcessedHref = currentHref;
-                lastProcessedRuleGeneration = ruleGeneration;
-                return;
-            }
-
-            const localContext = createLocalCleaningContext(urlObj);
-            if (localContext.pairs.every(pair => isLocalRemoval(pair, localContext))) {
-                urlObj.search = '';
-                originalReplaceState.call(history, history.state, '', urlObj.href);
-                lastProcessedHref = location.href;
-                lastProcessedRuleGeneration = ruleGeneration;
-                return;
-            }
-
-            initializeRemoteRuleSourcesOnce();
+            const cleaned = cleanURL(urlObj);
             const processingGeneration = ruleGeneration;
-            const cleaned = cleanURL(currentHref, urlObj, localContext);
             if (cleaned) originalReplaceState.call(history, history.state, '', cleaned);
             lastProcessedHref = location.href;
             lastProcessedRuleGeneration = processingGeneration;
