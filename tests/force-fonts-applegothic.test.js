@@ -173,6 +173,15 @@ test('Given 淘寶 site-nav-icon 與常見 Icon class，When 產生排除 select
   assert.ok(css.includes('[data-icon]'));
 });
 
+test('Given Schneider 商品與文件區的 se-icon 不共用 class，When 元件尚未初始化，Then 所有宿主都使用圖示字型', () => {
+  const environment = createEnvironment();
+  environment.run();
+  const css = environment.styles[0];
+
+  assert.match(css, /:not\([^)]*, se-icon[,)]/);
+  assert.match(css, /(?:^|\n)\s*se-icon\s*\{\s*font-family:\s*var\(--se-icon-font-family,\s*"se-icon"\);/);
+});
+
 test('Given Claude 等 SVG 圖示含文字節點，When 產生排除 selector，Then 保留 SVG 子樹原始字型', () => {
   const environment = createEnvironment();
   environment.run();

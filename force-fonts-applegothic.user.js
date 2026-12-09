@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         替換字體為 AppleGothic
 // @namespace    https://chris.taipei
-// @version      0.4.17
+// @version      0.4.18
 // @description  使用 CSS 將一般頁面字體改為 AppleGothic，並保留常見 Icon Font 與程式碼字體
 // @author       chris1004tw
 // @match        *://*/*
@@ -63,9 +63,11 @@
         return [`[class^="${prefix}" i]`, `[class*=" ${prefix}" i]`];
     }
 
+    const SE_PRODUCT_ICON = 'se-icon';
     const ICON_SELECTORS = Object.freeze([
         // 多數 Icon Font 使用 <i> 或在該元素的偽元素上繪製；保留整個元素以避免誤套一般字型。
         'i',
+        SE_PRODUCT_ICON,
         '[data-icon]',
         // Claude 的 Anthropicons glyph 使用 data-cds="Icon"，不是 inline font-family。
         '[data-cds="Icon"]',
@@ -121,6 +123,11 @@
                 font-family: ${TARGET_FONT} !important;
             }
 
+
+            /* 商品頁可能先顯示 ligature 才初始化 se-icon；此時宿主不能繼承一般文字字型。 */
+            ${SE_PRODUCT_ICON} {
+                font-family: var(--se-icon-font-family, "se-icon");
+            }
 
             /* 放在一般規則之後，確保程式碼英數仍優先使用等寬字體。 */
             /* GitHub 只使用程式碼語意 class；不得用會命中首頁版面 utility 的 class 子字串。 */
