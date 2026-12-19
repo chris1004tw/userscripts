@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         替換字體為 AppleGothic
 // @namespace    https://chris.taipei
-// @version      0.4.18
-// @description  使用 CSS 將一般頁面字體改為 AppleGothic，並保留常見 Icon Font 與程式碼字體
+// @version      0.4.19
+// @description  將網頁一般文字改為 AppleGothic，保留程式碼、常見等寬文字與圖示的原始字體
 // @author       chris1004tw
 // @match        *://*/*
 // @grant        GM_addStyle
@@ -26,18 +26,24 @@
     // CSS 無法直接以 computed font-family 判斷圖示字型；保留高召回率的圖示元素與已確認 class token。
     // Trip.com 飯店頁以 smarticon、ic 與 hotel_desktop_trip- 承載 PUA 偽元素圖示。
     const ICON_CLASS_TOKENS = Object.freeze([
-        'icon', 'ficon', 'iconfont', 'icomoon', 'fontawesome', 'material-icons', 'material-icons-extended',
-        'material-icons-outlined', 'glyphicon', 'ottd', 'smarticon', 'ic', 'hotel_desktop_trip-',
-        'google-material-icons', 'google-symbols',
-        'devsite-nav-toggle',
+        'icon', 'ficon', 'iconfont', 'icomoon', 'icofont', 'fontawesome', 'glyphicon',
+        'material-icons', 'material-icons-extended', 'material-icons-outlined', 'material-icons-round',
+        'material-icons-sharp', 'material-icons-two-tone', 'mdi', 'zmdi',
         'material-symbols-outlined', 'material-symbols-rounded', 'material-symbols-sharp',
-        'octicon', 'feather', 'ionicon', 'themify', 'anticon', 'boxicon',
+        'google-material-icons', 'google-symbols', 'devsite-nav-toggle',
+        // 基本 class 也能單獨承載字元，不一定另有 fa-* 等圖示名稱。
+        'fa', 'fas', 'far', 'fal', 'fad', 'fab', 'fat', 'fass', 'fasr',
+        'ph', 'ph-thin', 'ph-light', 'ph-bold', 'ph-fill', 'ph-duotone',
+        'bi', 'bx', 'pi', 'ti', 'wi', 'fi', 'fe', 'lnr', 'lni', 'typcn',
+        'codicon', 'devicons', 'octicon', 'mega-octicon', 'dashicons', 'genericon',
+        'feather', 'ion', 'ionicon', 'ionicons', 'themify', 'anticon', 'boxicon',
+        'f7-icons', 'framework7-icons', 'ottd', 'smarticon', 'ic', 'hotel_desktop_trip-',
         'global-iconfont', 'woo-font', 'x-tool', 'x-tool-tool-el', 'x-tool-img'
     ]);
     const ICON_CLASS_PREFIXES = Object.freeze([
         'fa-', 'fas-', 'far-', 'fal-', 'fad-', 'fab-', 'bi-', 'ri-', 'mdi-', 'mi-',
         'oi-', 'ti-', 'si-', 'gi-', 'ai-', 'di-', 'fi-', 'hi-', 'pi-', 'vi-', 'wi-',
-        'ci-', 'bx-', 'bxs-', 'bxl-', 'pe-7s-'
+        'ci-', 'bx-', 'bxs-', 'bxl-', 'pe-7s-', 'la-', 'devicon-', 'icofont-', 'eicon-', 'cil-', 'cib-'
     ]);
 
     // 天貓以自訂字型把隨機漢字碼位映射為價格數字；必須保留其原始 font-family 才能正確解碼。
@@ -63,6 +69,34 @@
         return [`[class^="${prefix}" i]`, `[class*=" ${prefix}" i]`];
     }
 
+    // 限定宣告開頭，避免把 --code-font: monospace 這類自訂屬性當成整頁的字型。
+    const INLINE_FONT_PROPERTIES = ['font-family:', 'font:'].flatMap(property => [
+        `[style^="${property}" i]`, `[style*=";${property}" i]`, `[style*=" ${property}" i]`
+    ]).join(', ');
+
+    /**
+     * 將行內字型宣告與可辨識的字型名稱組合為同一個元素的排除條件。
+     *
+     * @param {string[]} names 字型名稱、各版本共用的名稱片段或專用字型變數。
+     * @returns {string} 同時符合宣告與名稱的 CSS selector；不掃描網頁。
+     */
+    function createInlineFontSelector(names) {
+        const families = names.map(name => `[style*="${name}" i]`).join(', ');
+        return `:is(${INLINE_FONT_PROPERTIES}):is(${families})`;
+    }
+
+    // 使用各套件共用的字型名稱片段涵蓋版本與字重，不以 icon、symbols 等一般字串排除。
+    const INLINE_ICON_FONT = createInlineFontSelector([
+        'FontAwesome', 'Font Awesome', 'var(--fa-font-', 'Line Awesome', 'Glyphicons Halflings', 'bootstrap-icons',
+        'Material Icons', 'Material Symbols', 'Material Design Icons', 'Material-Design-Iconic-Font',
+        'Google Symbols', 'Luminous Symbols', 'Segoe Fluent Icons', 'Segoe MDL2 Assets',
+        'FluentSystemIcons-', 'FabricMDL2Icons', 'codicon', 'Octicons', 'devicon', 'CoreUI-Icons-',
+        'Phosphor', 'remixicon', 'tabler-icons', 'primeicons', 'boxicons', 'Ionicons', 'Framework7 Icons',
+        'icomoon', 'iconfont', 'IcoFont', 'fontello', 'fontisto', 'dashicons', 'Genericons', 'eicons',
+        'feathericon', 'lucide', 'themify', 'typicons', 'lineicons', 'Linearicons-Free', 'simple-line-icons',
+        'foundation-icons', 'map-icons', 'weathericons', 'Pe-icon-7-stroke', 'uicons-',
+        'anticon', 'element-icons', 'vant-icon', 'crn_font_ttd_mini_page', 'crn_font_ttd_product_sku_trip'
+    ]);
     const SE_PRODUCT_ICON = 'se-icon';
     const ICON_SELECTORS = Object.freeze([
         // 多數 Icon Font 使用 <i> 或在該元素的偽元素上繪製；保留整個元素以避免誤套一般字型。
@@ -71,7 +105,7 @@
         '[data-icon]',
         // Claude 的 Anthropicons glyph 使用 data-cds="Icon"，不是 inline font-family。
         '[data-cds="Icon"]',
-        'i[style*="font-family" i]',
+        INLINE_ICON_FONT,
         '[style*="Anthropicons-Variable" i]',
         // Google Workspace 說明中心的篩選器清除圖示沒有 material-icons class。
         '.devsite-book-nav-filter .filter-clear-button',
@@ -85,6 +119,21 @@
         ...ICON_CLASS_TOKENS.map(createClassTokenSelector),
         ...ICON_CLASS_PREFIXES.flatMap(createClassPrefixSelectors)
     ]);
+    const GITHUB_CODE_INPUT = '#read-only-cursor-text-area';
+    const GITHUB_CODE_BLOCK = ':is(.react-code-lines, .react-code-text, .react-file-line, .react-line-number, .blob-code, .blob-num)';
+    const INLINE_MONOSPACE_FONT = createInlineFontSelector([
+        'monospace', 'var(--font-mono)', 'Consolas', 'Courier New', 'Menlo', 'Monaco', 'Lucida Console',
+        'Cascadia Code', 'Cascadia Mono', 'Fira Code', 'JetBrains Mono', 'Source Code Pro',
+        'SF Mono', 'SFMono-Regular', 'Roboto Mono', 'IBM Plex Mono'
+    ]);
+    const MONOSPACE_ROOT = `:is(${[
+        'pre', 'code', 'kbd', 'samp', 'tt',
+        '.mono', '.monospace', '.font-mono', '.font-monospace', '.text-mono', '.text-monospace',
+        GITHUB_CODE_INPUT, GITHUB_CODE_BLOCK,
+        INLINE_MONOSPACE_FONT
+    ].join(', ')})`;
+    // 只排除容器仍會讓語法上色的 span 被一般字型覆寫。
+    const MONOSPACE_TREE = `${MONOSPACE_ROOT}, ${MONOSPACE_ROOT} *`;
     const PRESERVED_FONT_SELECTORS = Object.freeze([
         // SVG 圖示可能以文字節點搭配頁面原始字型繪製；保留整棵圖形子樹。
         'svg',
@@ -93,6 +142,7 @@
         '.xterm',
         '.xterm *',
         ...ICON_SELECTORS,
+        MONOSPACE_TREE,
         ...PRESERVED_FONT_CLASS_TOKENS.map(createClassTokenSelector),
         // 天貓價格的自訂字型常掛在容器上；其子元素也必須沿用原始字型。
         ...PRESERVED_FONT_CLASS_TOKENS.map(token => `${createClassTokenSelector(token)} *`)
@@ -117,8 +167,7 @@
                 unicode-range: U+1100-11FF, U+3130-318F, U+A960-A97F, U+AC00-D7AF, U+D7B0-D7FF;
             }
 
-            html,
-            body,
+            :is(html, body):not(:where(${MONOSPACE_TREE})),
             ${TEXT_SELECTOR} {
                 font-family: ${TARGET_FONT} !important;
             }
@@ -129,27 +178,12 @@
                 font-family: var(--se-icon-font-family, "se-icon");
             }
 
-            /* 放在一般規則之後，確保程式碼英數仍優先使用等寬字體。 */
-            /* GitHub 只使用程式碼語意 class；不得用會命中首頁版面 utility 的 class 子字串。 */
-            #read-only-cursor-text-area,
-            :where(.react-code-lines *),
-            :where(.blob-code *),
-            :where(pre *),
-            :where(code *),
-            .react-code-lines,
-            .react-code-text,
-            .react-file-line,
-            .react-line-number,
-            .blob-code,
-            .blob-num,
-            .highlight pre,
-            .highlight code,
-            code,
-            pre:has(code),
-            kbd,
-            samp,
-            tt {
-                font-family: ${CODE_FONT} !important;
+            /* GitHub 缺少字型宣告時才提供備援；巢狀行號與文字沿用外層字型。 */
+            @layer {
+                ${GITHUB_CODE_INPUT},
+                ${GITHUB_CODE_BLOCK}:not(:where(${MONOSPACE_ROOT} *)) {
+                    font-family: ${CODE_FONT};
+                }
             }
         `;
     }

@@ -90,71 +90,78 @@ test('Given 多分頁可能修改黑名單，When 切換目前網站，Then call
   assert.match(environment.alerts[0], /重新整理後生效/);
 });
 
-test('Given 一般、簡體與程式碼內容，When 產生 CSS，Then中文一律優先使用 AppleGothic', () => {
+test('Given 一般文字，When 產生 CSS，Then 優先使用 AppleGothic 並保留字型回退順序', () => {
   const environment = createEnvironment();
   environment.run();
   const css = environment.styles[0];
 
   assert.ok(css.includes(`font-family: ${TARGET_FONT} !important`));
   assert.doesNotMatch(css, /font-family:\s*AppleGothicSC,\s*AppleGothic/);
-  assert.ok(css.includes(`font-family: ${CODE_FONT} !important`));
-  assert.ok(css.includes('#read-only-cursor-text-area'));
-  assert.ok(css.includes('pre'));
-  assert.ok(css.includes('code'));
 });
-test('Given GitHub Code view 程式碼區塊，When 產生 CSS，Then 保留專屬 selector 並套用等寬字體', () => {
+
+test('Given 獨立 pre、行內程式碼與等寬工具 class，When 套用一般字型，Then 容器和巢狀文字都保留原字型', () => {
   const environment = createEnvironment();
   environment.run();
   const css = environment.styles[0];
-  const codeRule = css.match(/([^{}]+)\{\s*font-family:\s*"Cascadia Code"[^{}]*\}/s)?.[0];
-  const githubCodeSelectors = [
-    '.react-code-lines',
-    ':where(.react-code-lines *)',
-    '.react-code-text',
-    '.react-file-line',
-    '.react-line-number',
-    '.blob-code',
-    '.blob-num',
-    '.highlight pre',
-    '.highlight code',
-    'code',
-    'pre:has(code)',
-    ':where(pre *)',
-    ':where(code *)',
-    'kbd',
-    'samp',
-    'tt',
-  ];
-
-  assert.ok(codeRule, '應存在程式碼字體規則');
-  for (const selector of githubCodeSelectors) {
-    assert.ok(codeRule.includes(selector), `程式碼字體規則應包含 selector：${selector}`);
+  const exclusions = css.match(/html body \*:not\((.+)\):not\(input/)?.[1];
+  const tree = exclusions?.match(/(:is\(.+?\)), \1 \*/)?.[1];
+  assert.ok(tree, '一般文字應同時排除等寬元素及其後代');
+  const roots = tree.slice(4, -1).split(', ');
+  for (const selector of ['pre', 'code', 'kbd', 'samp', 'tt', '.mono', '.monospace',
+    '.font-mono', '.font-monospace', '.text-mono', '.text-monospace']) {
+    assert.ok(roots.includes(selector), `缺少等寬元素：${selector}`);
   }
-  assert.match(codeRule, /font-family:\s*"Cascadia Code"/);
+  assert.doesNotMatch(css, /\[class\*="[^"]*mono/i);
+  assert.doesNotMatch(css, /font-family:\s*"Cascadia Code"[^;]*!important/);
+});
+
+test('Given 行內等寬字型，When 套用一般字型，Then 只以字型宣告及可辨識的等寬名稱排除', () => {
+  const environment = createEnvironment();
+  environment.run();
+  const css = environment.styles[0];
+  const textRule = css.match(/([^{}]+)\{\s*font-family:\s*AppleGothic,/)?.[1];
+
+  for (const property of ['font-family:', 'font:']) {
+    assert.ok(textRule.includes(`[style^="${property}" i]`));
+    assert.ok(textRule.includes(`[style*=";${property}" i]`));
+    assert.ok(textRule.includes(`[style*=" ${property}" i]`));
+    assert.ok(!textRule.includes(`[style*="${property}" i]`), '不能把 --code-font 等變數當作字型宣告');
+  }
+  for (const name of ['monospace', 'Consolas', 'Courier New', 'Fira Code', 'JetBrains Mono']) {
+    assert.ok(textRule.includes(`[style*="${name}" i]`), `缺少行內字型：${name}`);
+  }
+  assert.doesNotMatch(textRule, /\[style\*="mono" i\]/);
 });
 
 test('Given GitHub 首頁共用 data-hpc 與 padding utility class，When 產生程式碼 CSS，Then 不得把版面容器改成等寬字體', () => {
   const environment = createEnvironment();
   environment.run();
   const css = environment.styles[0];
-  const codeRule = css.match(/([^{}]+)\{\s*font-family:\s*"Cascadia Code"[^{}]*\}/s)?.[0];
 
-  assert.ok(codeRule, '應存在程式碼字體規則');
-  assert.doesNotMatch(codeRule, /\[data-hpc="true"\]/);
-  assert.doesNotMatch(codeRule, /\[class\*="pl-"\]/);
-  assert.doesNotMatch(codeRule, /\[class\*="react-code"\]/);
-  assert.doesNotMatch(codeRule, /\[class\*="react-blob"\]/);
+  assert.doesNotMatch(css, /\[data-hpc="true"\]/);
+  assert.doesNotMatch(css, /\[class\*="pl-"\]/);
+  assert.doesNotMatch(css, /\[class\*="react-code"\]/);
+  assert.doesNotMatch(css, /\[class\*="react-blob"\]/);
 });
 
-test('Given GitHub Code view 的可選取程式碼 textarea，When 產生 CSS，Then exact selector 保有一般規則無法覆蓋的特異性', () => {
+test('Given GitHub Code view，When 網頁指定字型，Then 只為最外層程式碼提供低優先序的等寬備援', () => {
   const environment = createEnvironment();
   environment.run();
   const css = environment.styles[0];
-  const codeRule = css.match(/([^{}]+)\{\s*font-family:\s*"Cascadia Code"[^{}]*\}/s)?.[1];
+  const textRule = css.match(/([^{}]+)\{\s*font-family:\s*AppleGothic,/)?.[1];
+  const fallback = css.match(/@layer\s*\{\s*([^{}]+)\{\s*font-family:\s*([^;]+);/);
 
-  assert.ok(codeRule, '應存在程式碼字體規則');
-  assert.match(codeRule, /#read-only-cursor-text-area/);
-  assert.doesNotMatch(codeRule, /:where\([^)]*#read-only-cursor-text-area[^)]*\)/s);
+  assert.ok(fallback, '備援不能蓋過網站未分層的字型宣告');
+  assert.equal(fallback[2], CODE_FONT);
+  assert.match(fallback[1], /^#read-only-cursor-text-area,/);
+  const [targets, excluded] = fallback[1].split(':not(:where(');
+  assert.ok(excluded?.includes(' *'), '巢狀程式碼應繼承外層字型');
+  for (const selector of ['#read-only-cursor-text-area', '.react-code-lines', '.react-code-text',
+    '.react-file-line', '.react-line-number', '.blob-code', '.blob-num']) {
+    assert.ok(textRule.includes(selector), `一般文字不得覆寫 ${selector}`);
+    assert.ok(targets.includes(selector), `缺少 GitHub 等寬備援：${selector}`);
+  }
+  assert.doesNotMatch(targets, /(?:^|[,(]\s*)(?:pre|code|kbd|samp|tt)\b/);
 });
 
 
@@ -171,6 +178,54 @@ test('Given 淘寶 site-nav-icon 與常見 Icon class，When 產生排除 select
   assert.ok(css.includes('[class*="-icon " i]'));
   assert.ok(css.includes('[class*="-icon-" i]'));
   assert.ok(css.includes('[data-icon]'));
+});
+
+test('Given 圖示只有套件的基本 class，When 顯示字元或繼承字型的偽元素，Then 排除完整 token 而非一般文字的相似名稱', () => {
+  const environment = createEnvironment();
+  environment.run();
+  const exclusions = environment.styles[0].match(/html body \*:not\((.+)\):not\(input/)?.[1];
+
+  for (const token of ['fa', 'fas', 'far', 'fab', 'bi', 'mdi', 'zmdi', 'pi', 'ti', 'bx',
+    'material-icons-round', 'material-icons-sharp', 'material-icons-two-tone',
+    'ph', 'ph-duotone', 'ph-fill', 'codicon', 'devicons', 'dashicons', 'genericon',
+    'f7-icons', 'framework7-icons', 'lnr', 'typcn', 'lni', 'wi']) {
+    assert.ok(exclusions.includes(`[class~="${token}" i]`), `未保留 ${token} 宿主的字型`);
+    assert.ok(!exclusions.includes(`[class*="${token}" i]`), `不應比對 ${token} 子字串`);
+  }
+  assert.doesNotMatch(exclusions, /\[class\*="(?:icon|icons|font|symbol)" i\]/);
+});
+
+test('Given 圖示庫直接用圖示名稱套用字型，When 圖示不是第一個 class，Then 仍保留字型且不命中其他 token 的中段', () => {
+  const environment = createEnvironment();
+  environment.run();
+  const css = environment.styles[0];
+
+  for (const prefix of ['devicon-', 'icofont-', 'eicon-', 'cil-', 'cib-', 'la-']) {
+    assert.ok(css.includes(`[class^="${prefix}" i]`));
+    assert.ok(css.includes(`[class*=" ${prefix}" i]`));
+    assert.ok(!css.includes(`[class*="${prefix}" i]`));
+  }
+});
+
+test('Given 未帶圖示 class 的行內字型，When 排除已知字型與變體，Then 須同時有 font 或 font-family 宣告', () => {
+  const environment = createEnvironment();
+  environment.run();
+  const css = environment.styles[0];
+  const exclusions = css.match(/html body \*:not\((.+)\):not\(input/)?.[1];
+  const icons = [...exclusions.matchAll(/:is\((\[style[^()]+)\):is\((.*?)\), /g)]
+    .find(([, , names]) => names.includes('[style*="FontAwesome" i]'));
+
+  assert.ok(icons, '字型名稱不能單獨排除只定義 CSS 變數或背景圖的元素');
+  for (const property of ['font:', 'font-family:']) {
+    assert.ok(icons[1].includes(`[style^="${property}" i]`));
+    assert.ok(icons[1].includes(`[style*=" ${property}" i]`));
+  }
+  for (const name of ['Font Awesome', 'var(--fa-font-', 'Material Icons', 'Material Symbols',
+    'Segoe Fluent Icons', 'FabricMDL2Icons', 'Glyphicons Halflings', 'bootstrap-icons',
+    'remixicon', 'tabler-icons', 'Phosphor', 'primeicons', 'codicon', 'icomoon', 'iconfont']) {
+    assert.ok(icons[2].includes(`[style*="${name}" i]`), `未保留行內 ${name}`);
+  }
+  assert.doesNotMatch(css, /\[style\*="(?:icon|icons|symbol|material|awesome|segoe)" i\]/i);
 });
 
 test('Given Schneider 商品與文件區的 se-icon 不共用 class，When 元件尚未初始化，Then 所有宿主都使用圖示字型', () => {
