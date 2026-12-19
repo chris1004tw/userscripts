@@ -64,7 +64,7 @@
 
 | 名稱 | 說明 | 版本 | 連&#8288;結 |
 | :--- | :--- | :---: | :--- |
-| 替換字體為 AppleGothic | 將網頁的一般文字改為 AppleGothic，讓程式碼、常見等寬文字、終端機與圖示沿用原本的字型。若特定網站顯示異常，可從 Tampermonkey 選單將該網站加入黑名單。 | 0.4.19 | [安&#8288;裝](https://github.com/chris1004tw/userscripts/raw/main/force-fonts-applegothic.user.js) |
+| 替換字體為 AppleGothic | 將網頁的一般文字改為 AppleGothic，讓程式碼、常見等寬文字、終端機與圖示沿用原本的字型。若特定網站顯示異常，可從 Tampermonkey 選單將該網站加入黑名單。 | 0.4.20 | [安&#8288;裝](https://github.com/chris1004tw/userscripts/raw/main/force-fonts-applegothic.user.js) |
 
 <!--
 ## 維護索引
