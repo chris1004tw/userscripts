@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const vm = require('node:vm');
 const {
   readUserScript,
   runUserScript,
@@ -9,15 +10,132 @@ const {
 
 const SCRIPT_FILE = 'social-media-volume-fix.user.js';
 
+/** 在另一個 VM 執行正式 AudioWorklet，從 PCM 到影片音量都走正式程式。 */
+function createAudioRig({ suspended = false, blockModule = false } = {}) {
+  const contexts = [];
+  const modules = new Map();
+  let nextId = 0;
+  class AudioContext {
+    constructor({ sampleRate = 48000 }) {
+      this.sampleRate = sampleRate;
+      this.state = suspended ? 'suspended' : 'running';
+      this.audioWorklet = {
+        addModule: async url => {
+          if (blockModule) throw new Error('CSP');
+          vm.runInNewContext(modules.get(url), {
+            sampleRate,
+            AudioWorkletProcessor: class {},
+            registerProcessor: (name, Processor) => { this.Processor = Processor; },
+          });
+        },
+      };
+      contexts.push(this);
+    }
+
+    createMediaStreamSource(stream) {
+      this.stream = stream;
+      return {
+        connect(node) { stream.node = node; },
+        disconnect() { stream.disconnected = true; },
+      };
+    }
+
+    async resume() {
+      this.state = 'running';
+      this.onstatechange?.();
+    }
+
+    async close() {
+      this.state = 'closed';
+    }
+  }
+
+  class AudioWorkletNode {
+    constructor(context) {
+      this.port = { close() { this.closed = true; } };
+      this.processor = new context.Processor();
+      this.processor.port = { postMessage: data => this.port.onmessage?.({ data }) };
+    }
+
+    disconnect() {}
+  }
+
+  function prepare(video, { denied = false, silent = false } = {}) {
+    const captures = [];
+    video.captureStream = () => {
+      if (denied) throw new DOMException('CORS', 'SecurityError');
+      const track = kind => ({
+        kind,
+        readyState: 'live',
+        stop() { this.readyState = 'ended'; },
+      });
+      const audio = silent ? null : track('audio');
+      const picture = track('video');
+      const tracks = new Set(audio ? [audio, picture] : [picture]);
+      const stream = {
+        audio, picture,
+        getTracks: () => [...tracks],
+        getAudioTracks: () => [...tracks].filter(item => item.kind === 'audio'),
+        getVideoTracks: () => [...tracks].filter(item => item.kind === 'video'),
+        removeTrack(item) { tracks.delete(item); },
+        replaceSource(kind) {
+          const added = track(kind);
+          tracks.add(added);
+          this.onaddtrack?.({ currentTarget: this, track: added });
+          return added;
+        },
+      };
+      captures.push(stream);
+      return stream;
+    };
+    return captures;
+  }
+
+  return {
+    contexts, modules, prepare,
+    api: {
+      AudioContext, AudioWorkletNode,
+      MediaStream: class {
+        constructor(tracks) { this.tracks = tracks; }
+      },
+      Blob: class { constructor(parts) { this.text = parts.join(''); } },
+      URL: {
+        createObjectURL(blob) { modules.set(++nextId, blob.text); return nextId; },
+        revokeObjectURL(id) { modules.delete(id); },
+      },
+    },
+  };
+}
+
+/** 按實際 rendering quantum 分割 48 kHz 測試音，故意讓 100ms 邊界落在區塊內。 */
+function playTone(stream, seconds, peakDb, frequency = 1000, channels = [1, 1]) {
+  const amplitude = 10 ** (peakDb / 20);
+  const frames = Math.round(seconds * 48000);
+  const pcm = channels.map(() => new Float32Array(128));
+  for (let offset = 0; offset < frames; offset += 128) {
+    const count = Math.min(128, frames - offset);
+    for (let i = 0; i < count; i++) {
+      const sample = amplitude * Math.sin(2 * Math.PI * frequency * (offset + i) / 48000);
+      for (let c = 0; c < channels.length; c++) pcm[c][i] = sample * channels[c];
+    }
+    stream.node.processor.process([count === 128 ? pcm : pcm.map(row => row.subarray(0, count))]);
+  }
+}
+
+const settleAudio = () => new Promise(resolve => setImmediate(resolve));
+
 /**
  * 建立社群影片腳本所需的最小瀏覽器環境，並保留可觀察的 DOM、計時器與 GM 寫入紀錄。
  *
- * @param {{ volume?: number, muted?: boolean }} [initialSettings={}] 初始音量百分比與靜音狀態。
+ * @param {{ volume?: number, muted?: boolean, mode?: string, targetLufs?: number }} [initialSettings={}] 舊版或新版設定。
  * @param {{
  *   denyUnsafeDocumentEvents?: boolean,
  *   denyUnsafeObserverOptions?: boolean,
  *   isIframe?: boolean,
  *   hostname?: string,
+ *   loading?: boolean,
+ *   promptResult?: string,
+ *   audio?: ReturnType<typeof createAudioRig>,
  *   simulateMediaEvents?: boolean,
  *   platformVolume?: number,
  *   platformMuted?: boolean,
@@ -27,8 +145,9 @@ const SCRIPT_FILE = 'social-media-volume-fix.user.js';
  */
 function createEnvironment(initialSettings = {}, environmentOptions = {}) {
   let savedSettings = {
-    volume: initialSettings.volume ?? 30,
-    muted: initialSettings.muted ?? false,
+    volume: 30,
+    muted: false,
+    ...initialSettings,
   };
   let nextMenuId = 1;
   let nextTimerId = 1;
@@ -46,6 +165,8 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
   const documentListeners = new Map();
   const windowListeners = new Map();
   const pendingMediaEvents = [];
+  const promptDefaults = [];
+  let hitStack = [];
 
   /** 模擬頁面原生媒體元素，讓測試能區分原生狀態與 userscript setter。 */
   class FakeMediaElement {
@@ -54,6 +175,7 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
       this.nativeVolume = 1;
       this.nativeMuted = false;
       this.paused = true;
+      this.readyState = 4;
       this.nodeType = 1;
       this.isConnected = true;
       this.parentElement = null;
@@ -104,6 +226,27 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
     constructor() {
       super();
       this.tagName = 'VIDEO';
+      this.src = '';
+      this.currentSrc = '';
+      this.crossOrigin = null;
+    }
+
+    getAttribute(name) {
+      assert.equal(name, 'crossorigin');
+      return this.crossOrigin;
+    }
+
+    hasAttribute(name) {
+      return this.getAttribute(name) !== null;
+    }
+
+    removeAttribute(name) {
+      assert.equal(name, 'crossorigin');
+      this.crossOrigin = null;
+    }
+
+    getBoundingClientRect() {
+      return { left: 100, top: 50, right: 580, bottom: 320, width: 480, height: 270 };
     }
 
     /**
@@ -126,11 +269,39 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
      */
     constructor(children = []) {
       this.tagName = 'DIV';
+      this.style = {};
       this.nodeType = 1;
       this.isConnected = true;
       this.parentElement = null;
       this.children = [];
       children.forEach((child) => this.appendChild(child));
+    }
+
+    setAttribute(name, value) {
+      this[name] = value;
+    }
+
+    get textContent() {
+      return this.text ?? this.children.map(child => child.textContent).join('');
+    }
+
+    set textContent(value) {
+      this.text = value;
+    }
+
+    closest() {
+      return null;
+    }
+
+    remove() {
+      const siblings = this.parentElement.children;
+      siblings.splice(siblings.indexOf(this), 1);
+      this.parentElement = null;
+      this.isConnected = false;
+    }
+
+    get firstChild() {
+      return this.children[0] ?? null;
     }
 
     /** @returns {FakeElement | FakeVideoElement | null} 第一個直接子元素。 */
@@ -261,7 +432,11 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
   }
 
   const documentStub = {
-    readyState: 'complete',
+    readyState: environmentOptions.loading ? 'loading' : 'complete',
+    body: new FakeElement(),
+    createElement: () => new FakeElement(),
+    createElementNS: () => new FakeElement(),
+    elementsFromPoint: () => hitStack,
     querySelectorAll(selector) {
       assert.equal(selector, 'video');
       return currentVideos;
@@ -287,6 +462,9 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
 
   const pageWindow = {
     document: documentStub,
+    ...environmentOptions.audio?.api,
+    innerWidth: 1280,
+    innerHeight: 720,
     location: { hostname: environmentOptions.hostname ?? 'www.facebook.com' },
     HTMLMediaElement: FakeMediaElement,
     HTMLVideoElement: FakeVideoElement,
@@ -336,7 +514,7 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
   function setTimeoutStub(callback, delay = 0) {
     const id = nextTimerId;
     nextTimerId += 1;
-    timers.set(id, { callback, delay });
+    timers.set(id, { callback, due: currentTime + delay });
     return id;
   }
 
@@ -380,11 +558,15 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
     GM_registerMenuCommand(label, callback, menuOptions) {
       const id = menuOptions?.id ?? nextMenuId;
       if (menuOptions?.id == null) nextMenuId += 1;
-      menuRegistrations.push({ label, callback, menuOptions, id });
+      const registration = { label, callback, menuOptions, id };
+      const index = menuRegistrations.findIndex(item => item.id === id);
+      if (index >= 0) menuRegistrations[index] = registration;
+      else menuRegistrations.push(registration);
       return id;
     },
-    prompt() {
-      return null;
+    prompt(message, defaultValue) {
+      promptDefaults.push(defaultValue);
+      return environmentOptions.promptResult ?? null;
     },
   });
 
@@ -393,13 +575,51 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
     FakeVideoElement,
     observers,
     menuRegistrations,
+    menu(pattern) {
+      const command = menuRegistrations.find(item => pattern.test(item.label));
+      assert.ok(command, `缺少選單 ${pattern}`);
+      return command;
+    },
     settingsWrites,
     clearedTimerIds,
     timers,
     animationFrames,
     getSavedSettings: () => ({ ...savedSettings }),
+    promptDefaults,
+    body: documentStub.body,
+    wheel(target, options = {}, layers = [target]) {
+      hitStack = layers;
+      const event = {
+        target, isTrusted: true, shiftKey: true, cancelable: true, defaultPrevented: false,
+        clientX: 200, clientY: 100, deltaX: 0, deltaY: -100, deltaMode: 0,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.stopped = true; },
+        ...options,
+      };
+      dispatch(documentListeners, 'wheel', event);
+      return event;
+    },
     addCurrentVideo(video) {
       currentVideos.push(video);
+    },
+    changeSrc(target, src) {
+      target.src = src;
+      for (const observer of observers) {
+        const options = observer.observeCalls.at(-1)?.options;
+        if (options?.attributes && (!options.attributeFilter || options.attributeFilter.includes('src'))) {
+          observer.emit([{ type: 'attributes', attributeName: 'src', target, addedNodes: [], removedNodes: [] }]);
+        }
+      }
+    },
+    muteShortcut(options = {}) {
+      const event = {
+        target: documentStub.body, code: 'KeyM', shiftKey: true, isTrusted: true, cancelable: true,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.stopped = true; },
+        ...options,
+      };
+      dispatch(documentListeners, 'keydown', event);
+      return event;
     },
     dispatchDocument(type, event) {
       dispatch(documentListeners, type, event);
@@ -446,13 +666,21 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
       environmentOptions.platformMuted = state.muted;
     },
     /**
-     * 推進 volumechange burst 判定所使用的測試時間。
+     * 依到期時間執行計時器，同步推進媒體事件與滾輪手勢的測試時間。
      *
      * @param {number} milliseconds 要增加的毫秒數。
      * @returns {void} 無回傳值；副作用是更新 FakeDate.now() 的結果。
      */
     advanceTime(milliseconds) {
-      currentTime += milliseconds;
+      const end = currentTime + milliseconds;
+      while (timers.size) {
+        const [id, timer] = [...timers].sort((a, b) => a[1].due - b[1].due)[0];
+        if (timer.due > end) break;
+        currentTime = timer.due;
+        timers.delete(id);
+        timer.callback();
+      }
+      currentTime = end;
     },
     flushTimers() {
       let safetyCount = 0;
@@ -515,6 +743,134 @@ test('runtime iframe 防線仍會在任何事件、observer 與選單註冊前�
   assert.equal(env.animationFrames.size, 0);
 });
 
+const THREADS_MP4 = 'https://instagram.ftpe8-3.fna.fbcdn.net/o1/v/clip.mp4?sig=a%2Fb%3D&part=2#t=5';
+
+test('Threads 自動響度在第一個 src 通知就啟用匿名 CORS，不改簽章網址或等待下一幀', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 100 }, { hostname: 'www.threads.com', loading: true, audio });
+  const video = new env.FakeVideoElement();
+  const captures = audio.prepare(video);
+  env.addCurrentVideo(video);
+  video.readyState = 0;
+  env.changeSrc(video, THREADS_MP4);
+  assert.equal(video.crossOrigin, 'anonymous');
+  assert.equal(video.src, THREADS_MP4);
+  assert.equal(env.animationFrames.size, 0);
+  assert.equal(captures.length, 0);
+
+  video.currentSrc = video.src;
+  video.readyState = 4;
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(captures[0], 1, -6);
+  assert.ok(Math.abs(video.volume - 0.251) < 0.004);
+  env.wheel(video);
+  assert.match(env.body.textContent, /-17 LUFS.*自動調整中/);
+  env.advanceTime(300);
+  assert.equal(video.crossOrigin, 'anonymous');
+  assert.equal(captures.length, 1);
+  assert.equal(env.getSavedSettings().targetLufs, -17);
+});
+
+test('僅限 Threads 頂層及 HTTPS CDN 的 MP4，不處理其他主機、圖片、串流或偽裝網址', () => {
+  for (const hostname of ['threads.com', 'm.threads.com', 'notthreads.com', 'threads.com.example',
+    'www.facebook.com', 'www.instagram.com', 'x.com']) {
+    const env = createEnvironment({}, { hostname });
+    const video = new env.FakeVideoElement();
+    video.readyState = 0;
+    env.changeSrc(video, THREADS_MP4);
+    assert.equal(video.crossOrigin, ['threads.com', 'm.threads.com'].includes(hostname) ? 'anonymous' : null, hostname);
+  }
+  const frame = createEnvironment({}, { hostname: 'www.threads.com', isIframe: true });
+  assert.equal(frame.observers.length, 0);
+
+  const env = createEnvironment({}, { hostname: 'www.threads.com' });
+  const image = new env.FakeElement();
+  image.tagName = 'IMG';
+  env.changeSrc(image, THREADS_MP4);
+  assert.equal(image.crossOrigin, undefined);
+  for (const src of [
+    '', 'https://[', 'http://instagram.ftpe8-3.fna.fbcdn.net/v.mp4',
+    'https://fbcdn.net.example/v.mp4', 'https://fakefbcdn.net/v.mp4',
+    'https://cdn.fbcdn.net@other.test/v.mp4', 'https://example.org/?url=' + THREADS_MP4,
+    'https://video.fbcdn.net:8443/v.mp4', 'https://video.fbcdn.net/v.webm?video=a.mp4',
+    'https://video.fbcdn.net/v.mp4/other', 'blob:https://video.fbcdn.net/v.mp4',
+    'data:video/mp4;base64,AAAA',
+  ]) {
+    const video = new env.FakeVideoElement();
+    video.readyState = 0;
+    env.changeSrc(video, src);
+    assert.equal(video.crossOrigin, null, src);
+  }
+  for (const properties of [
+    { currentSrc: THREADS_MP4 }, { readyState: 1 }, { srcObject: {} }, { isConnected: false },
+    { crossOrigin: '' }, { crossOrigin: 'use-credentials' },
+  ]) {
+    const video = Object.assign(new env.FakeVideoElement(), { readyState: 0 }, properties);
+    env.changeSrc(video, THREADS_MP4);
+    assert.equal(video.crossOrigin, properties.crossOrigin ?? null);
+  }
+  assert.equal(env.animationFrames.size, 0);
+  assert.equal(env.settingsWrites.length, 0);
+});
+
+test('舊固定設定也自動準備 Threads 新來源；已載入影片不重載，換源只撤銷自己的 CORS', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ mode: 'fixed', volume: 45 }, { hostname: 'threads.com', audio });
+  const loaded = new env.FakeVideoElement();
+  const next = new env.FakeVideoElement();
+  const site = new env.FakeVideoElement();
+  for (const video of [loaded, next, site]) {
+    video.readyState = 0;
+    env.addCurrentVideo(video);
+  }
+  site.crossOrigin = 'anonymous';
+  Object.assign(loaded, { src: THREADS_MP4, currentSrc: THREADS_MP4, readyState: 4, currentTime: 12, paused: false });
+  audio.prepare(loaded, { denied: true });
+  env.observers[0].emit([{ addedNodes: [loaded] }]);
+  env.drainAnimationFrames();
+  await settleAudio();
+  assert.equal(loaded.crossOrigin, null);
+  assert.equal(loaded.src, THREADS_MP4);
+  assert.equal(loaded.currentTime, 12);
+  assert.equal(loaded.paused, false);
+  assert.equal(loaded.volume, 0.45 ** 2);
+
+  env.changeSrc(next, THREADS_MP4);
+  assert.equal(next.crossOrigin, 'anonymous');
+  env.changeSrc(site, THREADS_MP4);
+  env.changeSrc(next, 'https://other.example/next.mp4');
+  env.changeSrc(site, 'https://other.example/next.mp4');
+  assert.equal(next.crossOrigin, null);
+  assert.equal(site.crossOrigin, 'anonymous');
+  env.changeSrc(next, THREADS_MP4 + '0');
+  assert.equal(next.crossOrigin, 'anonymous');
+});
+
+test('Threads 重用影片節點、從 bfcache 返回及終局離頁時，CORS 設定不外溢', () => {
+  const env = createEnvironment({}, { hostname: 'www.threads.com' });
+  const video = new env.FakeVideoElement();
+  video.readyState = 0;
+  video.src = THREADS_MP4;
+  env.observers[0].emit([{ addedNodes: [video] }]);
+  assert.equal(video.crossOrigin, 'anonymous');
+  env.changeSrc(video, 'https://other.example/movie.mp4');
+  assert.equal(video.crossOrigin, null);
+  env.dispatchWindow('pagehide', { persisted: true });
+  env.dispatchWindow('pageshow', { persisted: true });
+  env.changeSrc(video, THREADS_MP4);
+  assert.equal(video.crossOrigin, 'anonymous');
+  video.crossOrigin = 'use-credentials';
+  env.changeSrc(video, '');
+  assert.equal(video.crossOrigin, 'use-credentials');
+  env.dispatchWindow('pagehide', { persisted: false });
+  const later = new env.FakeVideoElement();
+  later.readyState = 0;
+  env.changeSrc(later, THREADS_MP4);
+  assert.equal(later.crossOrigin, null);
+});
+
 test('observer callback 不掃描新增子樹，影片改由逐幀 traversal 套用設定', () => {
   const env = createEnvironment({ volume: 50, muted: true });
   const directVideo = new env.FakeVideoElement();
@@ -535,6 +891,34 @@ test('observer callback 不掃描新增子樹，影片改由逐幀 traversal 套
   assert.equal(directVideo.muted, true);
   assert.equal(nestedVideo.volume, 0.25);
   assert.equal(nestedVideo.muted, true);
+});
+
+test('空容器不佔用掃描幀，之後插入影片仍會套用備用音量', () => {
+  const env = createEnvironment({ volume: 40 });
+  const root = new env.FakeElement();
+  env.observers[0].emit([{ addedNodes: [root] }]);
+  assert.equal(env.animationFrames.size, 0);
+
+  const video = root.appendChild(new env.FakeVideoElement());
+  env.observers[0].emit([{ target: root, addedNodes: [video] }]);
+  env.drainAnimationFrames();
+  assert.equal(video.volume, 0.4 ** 2);
+});
+
+test('新增根與子樹工作重疊時仍能完成兄弟鏈，且不重複套用同一支影片', () => {
+  const env = createEnvironment({ volume: 40 });
+  const first = new env.FakeVideoElement();
+  const last = new env.FakeVideoElement();
+  const root = new env.FakeElement([first, new env.FakeElement([last])]);
+  let visits = 0;
+  Object.defineProperty(first, 'firstElementChild', {
+    get() { visits++; return null; },
+  });
+  env.observers[0].emit([{ addedNodes: [root] }, { target: root, addedNodes: [first] }]);
+  env.drainAnimationFrames();
+  assert.equal(first.volume, 0.4 ** 2);
+  assert.equal(last.volume, 0.4 ** 2);
+  assert.equal(visits, 1);
 });
 
 test('大型新增子樹每幀最多探索 100 個節點並將剩餘工作排到下一幀', () => {
@@ -674,9 +1058,9 @@ test('Firefox 拒絕 unsafeWindow.document 事件存取時仍會註冊 Tampermon
     { denyUnsafeDocumentEvents: true }
   );
 
-  assert.equal(env.menuRegistrations.length, 2);
-  assert.equal(env.menuRegistrations[0].label.includes('音量：50%'), true);
-  assert.equal(env.menuRegistrations[1].label.includes('未靜音'), true);
+  env.menu(/目標響度：-18 LUFS/);
+  env.menu(/備用音量：50%/);
+  env.menu(/未靜音/);
 });
 
 test('Firefox 拒絕 unsafeWindow observer 讀取 options 時仍會註冊選單', () => {
@@ -685,7 +1069,7 @@ test('Firefox 拒絕 unsafeWindow observer 讀取 options 時仍會註冊選單'
     { denyUnsafeObserverOptions: true }
   );
 
-  assert.equal(env.menuRegistrations.length, 2);
+  env.menu(/備用音量：50%/);
   assert.equal(env.observers.length, 1);
   assert.equal(env.observers[0].observeCalls.length, 1);
 });
@@ -877,7 +1261,7 @@ test('切換到下一次播放時，playing 會重新套用預設音量並重設
   assert.equal(video.muted, false);
 });
 
-test('只有 Tampermonkey 靜音選單會保存並同步 muted 設定', () => {
+test('Tampermonkey 靜音選單會保存並同步 muted 設定', () => {
   const env = createEnvironment({ muted: false });
   const video = new env.FakeVideoElement();
   env.addCurrentVideo(video);
@@ -887,7 +1271,780 @@ test('只有 Tampermonkey 靜音選單會保存並同步 muted 設定', () => {
   assert.equal(video.muted, false);
   muteMenu.callback();
 
-  assert.deepEqual(env.settingsWrites, [{ volume: 30, muted: true }]);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, volume: 30, muted: true }]);
   assert.equal(env.getSavedSettings().muted, true);
   assert.equal(video.muted, true);
+});
+
+test('沿用靜音設定時在首次播放提醒一次，重入、換片和一般音量事件不延長或重複顯示', () => {
+  const env = createEnvironment({ muted: true });
+  const video = new env.FakeVideoElement();
+  env.addCurrentVideo(video);
+  env.observers[0].emit([{ addedNodes: [video] }]);
+  env.drainAnimationFrames();
+  assert.equal(env.body.children.length, 0, '尚未播放時不干擾瀏覽');
+
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  assert.match(env.body.textContent, /目前已靜音.*Shift \+ M.*解除/);
+  const panel = env.body.firstElementChild;
+  assert.equal(panel.role, 'status');
+  env.advanceTime(2000);
+  env.dispatchDocument('volumechange', { target: video });
+  env.dispatchDocument('playing', { target: video });
+  env.advanceTime(500);
+  assert.equal(panel.style.opacity, '0');
+  env.advanceTime(160);
+  assert.equal(env.body.children.length, 0);
+
+  const next = new env.FakeVideoElement();
+  next.paused = false;
+  env.dispatchDocument('playing', { target: next });
+  assert.equal(next.muted, true);
+  assert.equal(env.body.children.length, 0);
+  assert.equal(env.settingsWrites.length, 0);
+});
+
+test('初始化時已有播放中的靜音影片也會提醒，離頁清除，bfcache 恢復不再提醒', () => {
+  const env = createEnvironment({ muted: true }, { loading: true });
+  const video = new env.FakeVideoElement();
+  video.paused = false;
+  env.addCurrentVideo(video);
+  env.dispatchWindow('DOMContentLoaded');
+  assert.match(env.body.textContent, /目前已靜音/);
+  env.dispatchWindow('pagehide', { persisted: true });
+  assert.equal(env.body.children.length, 0);
+  assert.equal(env.timers.size, 0);
+  env.dispatchWindow('pageshow', { persisted: true });
+  env.dispatchDocument('playing', { target: video });
+  assert.equal(env.body.children.length, 0);
+});
+
+test('預設未靜音及 X 自動播放的暫時靜音不顯示腳本靜音通知', () => {
+  const env = createEnvironment({}, { hostname: 'x.com' });
+  const video = new env.FakeVideoElement();
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  video.muted = true;
+  env.dispatchDocument('volumechange', { target: video });
+  env.dispatchDocument('playing', { target: video });
+  assert.equal(video.muted, true);
+  assert.equal(env.body.children.length, 0);
+  assert.equal(env.timers.size, 0);
+});
+
+test('Shift + M 與選單共用持久靜音設定，保存待存數值並同步目前與下一支影片', () => {
+  const env = createEnvironment({ targetLufs: -16 });
+  const current = new env.FakeVideoElement();
+  current.paused = false;
+  env.addCurrentVideo(current);
+  const muteId = env.menu(/未靜音.*Shift \+ M/).id;
+  env.wheel(current);
+  env.wheel(current, { altKey: true });
+  const event = env.muteShortcut();
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(event.stopped, true);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -15, volume: 35, muted: true }]);
+  assert.equal(current.muted, true);
+  assert.equal(env.menu(/已靜音.*Shift \+ M/).id, muteId);
+  assert.match(env.body.textContent, /目前已靜音.*Shift \+ M/);
+  env.advanceTime(2700);
+  const next = new env.FakeVideoElement();
+  next.paused = false;
+  env.addCurrentVideo(next);
+  env.dispatchDocument('playing', { target: next });
+  assert.equal(next.muted, true);
+  assert.equal(env.body.children.length, 0);
+  assert.equal(env.settingsWrites.length, 1);
+
+  env.muteShortcut();
+  assert.equal(current.muted, false);
+  assert.equal(next.muted, false);
+  assert.match(env.body.textContent, /已解除靜音.*-15 LUFS/);
+  assert.deepEqual(env.getSavedSettings(), { targetLufs: -15, volume: 35, muted: false });
+  env.menu(/未靜音/).callback();
+  assert.equal(env.getSavedSettings().muted, true);
+  assert.equal(env.menuRegistrations.length, 3);
+  env.dispatchWindow('pagehide', { persisted: false });
+  env.muteShortcut();
+  assert.equal(env.settingsWrites.length, 3);
+  assert.equal(env.timers.size, 0);
+});
+
+test('X 手動解除靜音時同步正在播放的影片，但不提早解除預載影片或反覆對抗平台回寫', () => {
+  const env = createEnvironment({}, { hostname: 'x.com', simulateMediaEvents: true });
+  const current = new env.FakeVideoElement();
+  const waiting = new env.FakeVideoElement();
+  current.paused = false;
+  waiting.nativeMuted = true;
+  env.addCurrentVideo(current);
+  env.addCurrentVideo(waiting);
+  env.dispatchDocument('playing', { target: current });
+  env.muteShortcut();
+  env.flushMediaEvents();
+  assert.equal(current.muted, true);
+  env.muteShortcut();
+  env.flushMediaEvents();
+  assert.equal(current.muted, false);
+  assert.equal(waiting.muted, true);
+
+  current.muted = true;
+  env.flushMediaEvents();
+  env.dispatchDocument('playing', { target: current });
+  assert.equal(current.muted, true, '手動操作不得重設同一來源的自動解除額度');
+  env.menu(/未靜音/).callback();
+  env.menu(/已靜音/).callback();
+  assert.equal(current.muted, false);
+  waiting.paused = false;
+  env.dispatchDocument('playing', { target: waiting });
+  assert.equal(waiting.muted, false);
+});
+
+test('Shift + M 不攔截編輯、組字、按鍵重複、其他組合或網頁合成事件', () => {
+  const env = createEnvironment();
+  const field = { closest: selector => selector.includes('input') ? field : null };
+  for (const options of [
+    { shiftKey: false }, { code: 'KeyN' }, { metaKey: true }, { ctrlKey: true }, { altKey: true },
+    { repeat: true }, { isComposing: true }, { isTrusted: false }, { cancelable: false },
+    { defaultPrevented: true }, { target: { isContentEditable: true } },
+    { target: field }, { composedPath: () => [field, env.body] },
+  ]) {
+    const event = env.muteShortcut(options);
+    assert.equal(event.stopped, undefined);
+    assert.equal(event.defaultPrevented, options.defaultPrevented);
+  }
+  assert.deepEqual(env.settingsWrites, []);
+  assert.equal(env.body.children.length, 0);
+});
+
+test('選單切換靜音即時提示，快速切換與滾輪共用單一提示並取消舊的淡出工作', () => {
+  const env = createEnvironment({ targetLufs: -16 });
+  env.menu(/未靜音/).callback();
+  assert.match(env.body.textContent, /目前已靜音/);
+  env.advanceTime(2500);
+  env.menu(/已靜音/).callback();
+  assert.equal(env.body.children.length, 1);
+  assert.match(env.body.textContent, /已解除靜音.*-16 LUFS/);
+  env.advanceTime(200);
+  assert.equal(env.body.firstElementChild.style.opacity, '1');
+
+  const video = new env.FakeVideoElement();
+  env.wheel(video, { altKey: true });
+  assert.equal(env.body.children.length, 1);
+  assert.match(env.body.textContent, /35%.*備用音量/);
+  assert.doesNotMatch(env.body.textContent, /已解除靜音/);
+  env.menu(/未靜音/).callback();
+  assert.equal(env.body.children.length, 1);
+  assert.match(env.body.textContent, /目前已靜音/);
+  assert.equal(env.getSavedSettings().volume, 35);
+  env.dispatchDocument('fullscreenchange', {});
+  assert.equal(env.timers.size, 0);
+  assert.equal(env.body.children.length, 0);
+});
+
+test('Shift + Alt + 滾輪立即調整未量測影片與提示，最後一格後才合併保存、同步其他影片和選單', () => {
+  const env = createEnvironment();
+  const video = new env.FakeVideoElement();
+  const other = new env.FakeVideoElement();
+  env.addCurrentVideo(video);
+  env.addCurrentVideo(other);
+  video.volume = 0.8; // 網站滑桿臨時值不是預設音量的起點。
+  const originalMenu = env.menu(/備用音量：30%.*Shift.*Alt.*滾輪/);
+
+  assert.equal(env.wheel(video, { altKey: true }).defaultPrevented, true);
+  assert.equal(video.volume, 0.35 ** 2);
+  assert.match(env.body.textContent, /35%.*備用音量/);
+  env.advanceTime(250);
+  env.wheel(video, { altKey: true });
+  assert.equal(video.volume, 0.4 ** 2);
+  assert.equal(env.body.children.length, 1);
+  assert.match(env.body.textContent, /40%/);
+  env.advanceTime(299);
+  assert.equal(env.settingsWrites.length, 0);
+  assert.equal(env.menu(/音量：/), originalMenu);
+  assert.equal(other.volume, 1);
+
+  env.advanceTime(1);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, volume: 40, muted: false }]);
+  assert.equal(other.volume, 0.4 ** 2);
+  assert.equal(env.menu(/音量：40%/).id, originalMenu.id);
+  const next = new env.FakeVideoElement();
+  env.dispatchDocument('playing', { target: next });
+  assert.equal(next.volume, 0.4 ** 2);
+
+  env.advanceTime(699);
+  assert.equal(env.body.children[0].style.opacity, '1');
+  env.advanceTime(1);
+  assert.equal(env.body.children[0].style.opacity, '0');
+  env.advanceTime(250);
+  assert.equal(env.body.children.length, 0);
+});
+
+test('一般捲動、其他修飾鍵、不可信事件與影片外操作不攔截也不改設定', () => {
+  const env = createEnvironment();
+  const video = new env.FakeVideoElement();
+  for (const options of [
+    { shiftKey: false }, { ctrlKey: true }, { altKey: true, shiftKey: false }, { metaKey: true },
+    { isTrusted: false }, { deltaY: 0 }, { cancelable: false }, { clientX: 600 },
+  ]) {
+    assert.equal(env.wheel(video, options).defaultPrevented, false);
+  }
+  assert.equal(env.wheel(new env.FakeElement()).defaultPrevented, false);
+  env.wheel(video, { defaultPrevented: true });
+  env.flushTimers();
+  assert.equal(video.volume, 1);
+  assert.equal(env.body.children.length, 0);
+  assert.equal(env.settingsWrites.length, 0);
+});
+
+test('播放器覆蓋層下可用橫向 Shift + Alt 滾輪，行與頁單位各一格且備用音量不超出 0～100%', () => {
+  for (const [start, direction, limit, back] of [[98, -1, 100, 95], [2, 1, 0, 5]]) {
+    const env = createEnvironment({ volume: start });
+    const video = new env.FakeVideoElement();
+    const layer = new env.FakeElement();
+    const event = env.wheel(layer, { altKey: true, deltaY: 0, deltaX: direction * 120 }, [layer, video]);
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(video.volume, limit / 100);
+    env.wheel(video, { altKey: true, deltaMode: 1, deltaY: direction * 3 });
+    assert.equal(video.volume, limit / 100);
+    env.advanceTime(300);
+    assert.equal(env.getSavedSettings().volume, limit);
+    env.wheel(video, { altKey: true, deltaMode: 2, deltaY: -direction });
+    env.advanceTime(300);
+    assert.equal(env.getSavedSettings().volume, back);
+  }
+});
+
+test('觸控板小位移按影片累積，停頓或換方向不沿用殘值', () => {
+  const env = createEnvironment();
+  const video = new env.FakeVideoElement();
+  const other = new env.FakeVideoElement();
+  const move = (target, deltaY, count) => {
+    for (let i = 0; i < count; i++) env.wheel(target, { altKey: true, deltaY });
+  };
+  move(video, -5, 10);
+  move(other, -5, 10);
+  env.advanceTime(400);
+  move(video, -5, 10);
+  move(video, 5, 5);
+  move(video, -5, 10);
+  assert.equal(env.body.children.length, 0);
+  assert.equal(env.settingsWrites.length, 0);
+  move(video, -5, 10);
+  assert.equal(video.volume, 0.35 ** 2);
+  env.advanceTime(300);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, volume: 35, muted: false }]);
+});
+
+test('合併保存期間操作選單，以最新音量切換靜音或精確輸入，不被舊計時器覆蓋', () => {
+  const env = createEnvironment({}, { promptResult: '47' });
+  const video = new env.FakeVideoElement();
+  env.addCurrentVideo(video);
+  env.wheel(video, { altKey: true });
+  env.menu(/未靜音/).callback();
+  assert.equal(video.muted, true);
+  assert.deepEqual(env.getSavedSettings(), { targetLufs: -18, volume: 35, muted: true });
+  env.wheel(video, { altKey: true });
+  assert.equal(video.muted, true);
+  assert.match(env.body.textContent, /已靜音/);
+  env.menu(/備用音量：35%/).callback();
+  env.flushTimers();
+  assert.deepEqual(env.promptDefaults, [40]);
+  assert.deepEqual(env.settingsWrites, [
+    { targetLufs: -18, volume: 35, muted: true },
+    { targetLufs: -18, volume: 47, muted: true },
+  ]);
+  assert.equal(video.volume, 0.47 ** 2);
+  assert.equal(video.muted, true);
+});
+
+test('滾輪不解除持久靜音，也不重開 X 同一來源的解除靜音額度', () => {
+  for (const muted of [true, false]) {
+    const env = createEnvironment({ muted }, { hostname: 'x.com', simulateMediaEvents: true });
+    const video = new env.FakeVideoElement();
+    env.addCurrentVideo(video);
+    video.paused = false;
+    env.dispatchDocument('playing', { target: video });
+    video.muted = true;
+    env.wheel(video, { altKey: true, deltaY: 100 });
+    env.advanceTime(300);
+    env.dispatchDocument('playing', { target: video });
+    env.flushMediaEvents();
+    assert.equal(video.muted, true);
+    assert.equal(video.volume, 0.25 ** 2);
+    assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, volume: 25, muted }]);
+  }
+});
+
+test('離頁前立即保存最後一格並清除提示，只有 bfcache 恢復後仍可用滾輪', () => {
+  for (const persisted of [false, true]) {
+    const env = createEnvironment();
+    const video = new env.FakeVideoElement();
+    env.wheel(video);
+    env.wheel(video, { altKey: true });
+    env.dispatchWindow('pagehide', { persisted });
+    assert.deepEqual(env.settingsWrites, [{ targetLufs: -17, volume: 35, muted: false }]);
+    assert.equal(env.timers.size, 0);
+    assert.equal(env.body.children.length, 0);
+    assert.equal(env.wheel(video, { altKey: true }).defaultPrevented, persisted);
+    env.flushTimers();
+    assert.equal(env.getSavedSettings().volume, persisted ? 40 : 35);
+  }
+});
+
+test('預設及舊固定模式都自動量測；保留原百分比作備用，Shift 只調目標響度', async () => {
+  for (const saved of [{}, { mode: 'fixed', volume: 42, targetLufs: -16 }]) {
+    const audio = createAudioRig();
+    const env = createEnvironment(saved, { audio });
+    const video = new env.FakeVideoElement();
+    const streams = audio.prepare(video);
+    const fallback = saved.volume ?? 30;
+    const target = saved.targetLufs ?? -18;
+    video.paused = false;
+    env.addCurrentVideo(video);
+    env.dispatchDocument('playing', { target: video });
+    await settleAudio();
+    assert.equal(video.volume, (fallback / 100) ** 2);
+    playTone(streams[0], 1, -6);
+    assert.ok(video.volume > (fallback / 100) ** 2, '備用音量不應限制自動增益');
+    env.wheel(video);
+    assert.match(env.body.textContent, new RegExp(`${target + 1} LUFS.*自動調整中`));
+    env.advanceTime(300);
+    assert.deepEqual(env.settingsWrites, [{ targetLufs: target + 1, volume: fallback, muted: false }]);
+  }
+});
+
+test('選單僅保留目標、備用音量和靜音三列，調整百分比不改既有響度或解除靜音', () => {
+  const env = createEnvironment({ mode: 'lufs', targetLufs: -16, muted: true }, { promptResult: '47' });
+  const video = new env.FakeVideoElement();
+  env.addCurrentVideo(video);
+  env.dispatchDocument('playing', { target: video });
+  const ids = env.menuRegistrations.map(item => item.id);
+  assert.equal(ids.length, 3);
+  const fallback = env.menu(/備用音量：30%.*Shift.*Alt.*滾輪/);
+  fallback.callback();
+  assert.deepEqual(env.promptDefaults, [30]);
+  assert.deepEqual(env.getSavedSettings(), { targetLufs: -16, volume: 47, muted: true });
+  assert.equal(video.volume, 0.47 ** 2);
+  assert.equal(video.muted, true);
+  assert.equal(env.menu(/備用音量：47%/).id, fallback.id);
+  env.menu(/目標響度：-16 LUFS/);
+  env.menu(/已靜音/).callback();
+  env.menu(/未靜音/);
+  assert.deepEqual(env.menuRegistrations.map(item => item.id), ids);
+});
+
+test('LUFS 的 Shift + Alt 滾輪即時調整備用百分比，交錯調整目標後只合併寫入一次', () => {
+  const env = createEnvironment({ targetLufs: -16 });
+  const video = new env.FakeVideoElement();
+  const other = new env.FakeVideoElement();
+  env.addCurrentVideo(video);
+  env.addCurrentVideo(other);
+  const layer = new env.FakeElement();
+  const event = env.wheel(layer, { altKey: true, deltaY: 0, deltaX: 100 }, [layer, video]);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(video.volume, 0.25 ** 2);
+  assert.match(env.body.textContent, /25%.*備用音量/);
+  assert.doesNotMatch(env.body.textContent, /LUFS/);
+  env.advanceTime(240);
+  env.wheel(video);
+  assert.match(env.body.textContent, /-15 LUFS.*暫用 25%/);
+  env.advanceTime(299);
+  assert.equal(env.settingsWrites.length, 0);
+  assert.equal(other.volume, 1);
+  env.advanceTime(1);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -15, volume: 25, muted: false }]);
+  assert.equal(other.volume, 0.25 ** 2);
+  env.menu(/目標響度：-15 LUFS/);
+  env.menu(/備用音量：25%/);
+});
+
+test('備用音量選單讀取待存百分比；取消、非法輸入與離頁不遺失另一個待存目標', () => {
+  for (const input of ['48', '', null, '7%', 'Infinity']) {
+    const env = createEnvironment({ muted: true }, { promptResult: input });
+    const video = new env.FakeVideoElement();
+    env.wheel(video, { deltaY: 100 });
+    env.wheel(video, { altKey: true });
+    assert.match(env.body.textContent, /35%.*備用音量.*已靜音/);
+    env.menu(/備用音量/).callback();
+    assert.deepEqual(env.promptDefaults, [35]);
+    env.dispatchWindow('pagehide', { persisted: false });
+    assert.deepEqual(env.settingsWrites, [
+      { targetLufs: -19, volume: input === '48' ? 48 : 35, muted: true },
+    ]);
+    assert.equal(env.timers.size, 0);
+  }
+});
+
+test('已量測的影片維持自動增益，備用音量只在量測失效後接手', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 100 }, { audio, promptResult: '42' });
+  const video = new env.FakeVideoElement();
+  const waiting = new env.FakeVideoElement();
+  waiting.nativeMuted = true;
+  video.paused = false;
+  env.addCurrentVideo(video);
+  env.addCurrentVideo(waiting);
+  const streams = audio.prepare(video);
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(streams[0], 1, -6);
+  const measured = video.volume;
+  assert.ok(measured < 0.3);
+  env.wheel(video, { altKey: true, deltaY: 100 });
+  assert.match(env.body.textContent, /95%.*備用音量/);
+  assert.equal(video.volume, measured);
+  env.advanceTime(300);
+  assert.equal(video.volume, measured);
+  assert.equal(waiting.volume, 0.95 ** 2);
+  env.menu(/備用音量：95%/).callback();
+  assert.equal(video.volume, measured);
+  assert.equal(waiting.muted, true);
+  assert.equal(waiting.volume, 0.42 ** 2);
+  assert.equal(streams.length, 1);
+  streams[0].audio.onended();
+  assert.equal(video.volume, 0.42 ** 2);
+  assert.deepEqual(env.getSavedSettings(), { targetLufs: -18, volume: 42, muted: false });
+});
+
+test('備用快捷鍵不接管其他組合或影片外事件，觸控板殘值不跨用，音量限制在 0～100%', () => {
+  for (const [start, deltaY, limit] of [[98, -40, 100], [2, 40, 0]]) {
+    const env = createEnvironment({ volume: start });
+    const video = new env.FakeVideoElement();
+    for (const invalid of [
+      { shiftKey: false }, { ctrlKey: true }, { metaKey: true }, { isTrusted: false },
+      { cancelable: false }, { clientX: 600 }, { deltaY: 0 },
+    ]) {
+      assert.equal(env.wheel(video, { altKey: true, ...invalid }).defaultPrevented, false);
+    }
+    assert.equal(env.wheel(new env.FakeElement(), { altKey: true }).defaultPrevented, false);
+    env.wheel(video, { deltaY });
+    env.wheel(video, { altKey: true, deltaY });
+    assert.equal(env.body.children.length, 0);
+    env.wheel(video, { altKey: true, deltaY });
+    assert.match(env.body.textContent, new RegExp(`${limit}%.*備用音量`));
+    env.advanceTime(300);
+    assert.deepEqual(env.getSavedSettings(), { targetLufs: -18, volume: limit, muted: false });
+    env.wheel(video, { altKey: true, deltaY, deltaMode: 1 });
+    env.advanceTime(300);
+    assert.equal(env.settingsWrites.length, 1);
+  }
+});
+
+test('自動響度每格 1 LU，範圍 -30～-10；精確輸入沿用待存值，不解除靜音', () => {
+  for (const [start, deltaY, limit] of [[-11, -100, -10], [-29, 100, -30]]) {
+    const env = createEnvironment({ targetLufs: start, muted: true }, { promptResult: '-21' });
+    const video = new env.FakeVideoElement();
+    env.wheel(video, { deltaY });
+    env.wheel(video, { deltaY });
+    assert.match(env.body.textContent, new RegExp(`${limit} LUFS`));
+    env.menu(/目標響度/).callback();
+    env.flushTimers();
+    assert.deepEqual(env.promptDefaults, [limit]);
+    assert.deepEqual(env.settingsWrites, [{ volume: 30, muted: true, targetLufs: -21 }]);
+  }
+  for (const invalid of ['', 'abc', '-20dB', null]) {
+    const env = createEnvironment({}, { promptResult: invalid });
+    env.menu(/目標響度/).callback();
+    assert.deepEqual(env.settingsWrites, []);
+  }
+});
+
+test('BS.1770 校準：997 Hz 單聲道、反相立體聲、高頻加權、LFE 排除及環繞權重', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 100, targetLufs: -24 }, { audio });
+  const video = new env.FakeVideoElement();
+  const captures = audio.prepare(video);
+  video.paused = false;
+  for (const [hz, channels, expected] of [
+    [997, [1], -15.01],
+    [1000, [1, -1], -12],
+    [10000, [1, 1], -8.7],
+    [1000, [1, 1, 0, 1, 0, 0], -12],
+    [1000, [0, 0, 0, 0, 1, 1], -10.5],
+  ]) {
+    env.dispatchDocument('playing', { target: video });
+    await settleAudio();
+    const stream = captures.at(-1);
+    playTone(stream, 0.3, -12, hz, channels);
+    assert.equal(video.volume, 1, '400ms 前維持備用音量');
+    playTone(stream, 1.2, -12, hz, channels);
+    const output = expected + 20 * Math.log10(video.volume);
+    assert.ok(Math.abs(output + 24) < 0.12, `${hz} Hz ${channels}: ${output} LUFS`);
+    env.dispatchDocument('emptied', { target: video });
+  }
+  assert.equal(env.settingsWrites.length, 0);
+});
+
+test('3 秒響度抑制短暫安靜後的回升，400ms 響度壓低突增，靜音不放大且增益不超過原聲', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 100 }, { audio, simulateMediaEvents: true });
+  const video = new env.FakeVideoElement();
+  video.paused = false;
+  env.addCurrentVideo(video);
+  const streams = audio.prepare(video);
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  const stream = streams[0];
+  playTone(stream, 3, -6);
+  env.flushMediaEvents();
+  assert.ok(Math.abs(video.volume - 0.2512) < 0.004);
+  playTone(stream, 1, -30);
+  assert.ok(video.volume > 0.25 && video.volume < 0.28, '短期窗仍保留兩秒大聲片段');
+  const beforeSilence = video.volume;
+  playTone(stream, 3, -Infinity);
+  assert.ok(video.volume <= beforeSilence, '不在停頓時拉高音量');
+  playTone(stream, 0.5, -30);
+  assert.ok(video.volume < 0.5, '放大方向必須平滑');
+  playTone(stream, 14, -30);
+  assert.ok(video.volume <= 1 && video.volume > 0.99);
+  playTone(stream, 0.5, -6);
+  assert.ok(video.volume < 0.34, '短時間突增不能等完整 3 秒才壓低');
+  env.wheel(video, { deltaY: 100 });
+  assert.match(env.body.textContent, /-19 LUFS.*調整中/);
+  env.advanceTime(300);
+  assert.ok(video.volume < 0.34, '保存目標不應把正在調整的影片重設至 100%');
+  playTone(stream, 1, -6);
+  assert.ok(Math.abs(video.volume - 0.224) < 0.004);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -19, volume: 100, muted: false }]);
+});
+
+test('無 API、跨來源、無音軌、模組失敗或無樣本時沿用備用音量，釋放捕獲資源', async () => {
+  for (const reason of ['unsupported', 'denied', 'silent', 'blocked', 'timeout', 'ended', 'processorerror']) {
+    const audio = createAudioRig({ blockModule: reason === 'blocked' });
+    const env = createEnvironment({ volume: 45 }, { audio });
+    const video = new env.FakeVideoElement();
+    const captures = reason === 'unsupported' ? [] : audio.prepare(video, {
+      denied: reason === 'denied', silent: reason === 'silent',
+    });
+    video.paused = false;
+    env.dispatchDocument('playing', { target: video });
+    await settleAudio();
+    if (reason === 'ended' || reason === 'processorerror') {
+      const stream = captures[0];
+      playTone(stream, 1, -2);
+      assert.notEqual(video.volume, 0.45 ** 2);
+      if (reason === 'ended') stream.audio.onended();
+      else stream.node.onprocessorerror();
+    }
+    env.advanceTime(5000);
+    assert.equal(video.volume, 0.45 ** 2, reason);
+    assert.equal(video.muted, false);
+    assert.ok(audio.contexts.every(context => context.state === 'closed'), reason);
+    assert.ok(captures.every(s => s.getTracks().every(t => t.readyState === 'ended')), reason);
+    assert.equal(audio.modules.size, 0);
+    env.wheel(video);
+    assert.match(env.body.textContent, /-17 LUFS.*45%/);
+  }
+});
+
+test('只量測播放中影片，靜音、暫停、換源、移除及 bfcache 釋放資源並拒絕舊回呼', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 80 }, { audio });
+  const video = new env.FakeVideoElement();
+  const idle = new env.FakeVideoElement();
+  const streams = audio.prepare(video);
+  const idleStreams = audio.prepare(idle);
+  env.addCurrentVideo(video);
+  env.addCurrentVideo(idle);
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  assert.equal(idleStreams.length, 0);
+  assert.equal(streams[0].picture.readyState, 'ended');
+  playTone(streams[0], 1.2, -6);
+  assert.ok(video.volume < 0.3);
+  const stale = streams[0].node.port.onmessage;
+  env.menu(/未靜音/).callback();
+  assert.equal(video.muted, true);
+  stale({ data: 1 });
+  assert.equal(video.volume, 0.8 ** 2);
+  assert.equal(streams[0].audio.readyState, 'ended');
+  for (const kind of ['audio', 'video']) {
+    const extra = streams[0].replaceSource(kind);
+    assert.equal(extra.readyState, 'ended', '停用後瀏覽器在舊擷取串流新增的軌道也要停止');
+    assert.ok(!streams[0].getTracks().includes(extra));
+  }
+  video.srcObject = { getTracks: () => [] };
+  const liveTrack = streams[0].replaceSource('audio');
+  assert.equal(liveTrack.readyState, 'live', '舊串流不可停止換源後網站自行提供的直播軌');
+  assert.ok(!streams[0].getTracks().includes(liveTrack));
+  video.srcObject = null;
+  env.menu(/已靜音/).callback();
+  video.paused = true;
+  env.dispatchDocument('pause', { target: video });
+  await settleAudio();
+  assert.ok(audio.contexts.every(context => context.state === 'closed'));
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  const second = streams.at(-1);
+  env.dispatchDocument('loadedmetadata', { target: video });
+  assert.equal(second.audio.readyState, 'ended');
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  env.dispatchWindow('pagehide', { persisted: true });
+  assert.equal(streams.at(-1).audio.readyState, 'ended');
+  env.dispatchWindow('pageshow', { persisted: true });
+  await settleAudio();
+  assert.equal(streams.at(-1).audio.readyState, 'live');
+  video.isConnected = false;
+  env.observers[0].emit([{ addedNodes: [], removedNodes: [video] }]);
+  assert.equal(streams.at(-1).audio.readyState, 'ended');
+  env.dispatchWindow('pagehide', { persisted: false });
+  assert.ok(audio.contexts.every(context => context.state === 'closed'));
+  assert.equal(env.timers.size, 0);
+});
+
+test('讀取器中途不再傳回樣本時，撤銷過期增益且不等待下一個播放事件', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 70 }, { audio });
+  const video = new env.FakeVideoElement();
+  const streams = audio.prepare(video);
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(streams[0], 1, -6);
+  assert.ok(video.volume < 0.3);
+  env.advanceTime(6100);
+  assert.equal(video.volume, 0.7 ** 2);
+  assert.equal(streams[0].audio.readyState, 'ended');
+  assert.equal(env.timers.size, 0);
+});
+
+test('直播串流只釋放音軌副本；量測中斷時恢復備用音量，不關閉網站的原始音軌', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 90 }, { audio });
+  const video = new env.FakeVideoElement();
+  const copy = { readyState: 'live', stop() { this.readyState = 'ended'; } };
+  const original = { ...copy, clone() { return copy; } };
+  video.srcObject = { getAudioTracks: () => [original] };
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  const context = audio.contexts[0];
+  playTone(context.stream, 1, -6);
+  assert.ok(video.volume < 0.3);
+  context.state = 'suspended';
+  context.onstatechange();
+  assert.equal(video.volume, 0.9 ** 2);
+  assert.equal(original.readyState, 'live');
+  assert.equal(copy.readyState, 'ended');
+});
+
+test('瀏覽器暫停 AudioContext 時等可信操作，兩支播放影片獨立調整且不重複建立工作', async () => {
+  const audio = createAudioRig({ suspended: true });
+  const env = createEnvironment({ volume: 100 }, { audio });
+  const videos = [new env.FakeVideoElement(), new env.FakeVideoElement()];
+  const streams = videos.map(video => audio.prepare(video));
+  for (const video of videos) {
+    video.paused = false;
+    env.dispatchDocument('playing', { target: video });
+    env.dispatchDocument('playing', { target: video });
+  }
+  await settleAudio();
+  env.dispatchDocument('keydown', { isTrusted: false });
+  assert.equal(audio.contexts[0].state, 'suspended');
+  env.dispatchDocument('pointerdown', { isTrusted: true });
+  await settleAudio();
+  assert.equal(audio.contexts.length, 1);
+  assert.deepEqual(streams.map(group => group.length), [1, 1]);
+  playTone(streams[0][0], 1, -6);
+  playTone(streams[1][0], 1, -12);
+  assert.ok(Math.abs(videos[0].volume - 0.251) < 0.004);
+  assert.ok(Math.abs(videos[1].volume - 0.501) < 0.004);
+  env.dispatchWindow('pagehide', { persisted: false });
+  assert.equal(audio.contexts[0].state, 'closed');
+  assert.ok(streams.every(group => group[0].audio.readyState === 'ended'));
+});
+
+test('X 的原生音訊幀與禁止 Worklet 的頁面共用響度校準，換源後不再套用舊幀', async () => {
+  for (const [hostname, sampleRate] of [['x.com', 44100], ['www.facebook.com', 48000]]) {
+    const audio = createAudioRig({ blockModule: true });
+    let frames;
+    let released = 0;
+    audio.api.MediaStreamTrackProcessor = class {
+      constructor() {
+        this.readable = new ReadableStream({ start(controller) { frames = controller; } });
+      }
+    };
+    const env = createEnvironment({ volume: 100 }, { audio, hostname });
+    const video = new env.FakeVideoElement();
+    const captures = audio.prepare(video);
+    video.paused = false;
+    env.dispatchDocument('playing', { target: video });
+    await settleAudio();
+    const numberOfFrames = sampleRate / 50;
+    for (let i = 0; i < 60; i++) {
+      frames.enqueue({
+        sampleRate, numberOfChannels: 2, numberOfFrames,
+        copyTo(buffer, { planeIndex }) {
+          const peak = (planeIndex ? -1 : 1) * 10 ** (-12 / 20);
+          for (let j = 0; j < numberOfFrames; j++) {
+            buffer[j] = peak * Math.sin(2 * Math.PI * j * 1000 / sampleRate);
+          }
+        },
+        close() { released++; },
+      });
+    }
+    await settleAudio();
+    assert.ok(Math.abs(20 * Math.log10(video.volume) + 6) < 0.12, `${hostname} ${sampleRate} Hz`);
+    assert.equal(released, 60);
+    assert.equal(audio.modules.size, 0);
+    env.dispatchDocument('emptied', { target: video });
+    await settleAudio();
+    assert.equal(video.volume, 1);
+    assert.equal(captures[0].audio.readyState, 'ended');
+    assert.equal(frames.desiredSize, 0);
+    assert.equal(env.settingsWrites.length, 0);
+  }
+});
+
+test('X 同來源暫停再播放時恢復量測，但不重複解除平台靜音', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 100 }, { audio, hostname: 'x.com' });
+  const video = new env.FakeVideoElement();
+  const streams = audio.prepare(video);
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(streams[0], 1, -6);
+  video.paused = true;
+  env.dispatchDocument('pause', { target: video });
+  assert.equal(streams[0].audio.readyState, 'ended');
+
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(streams[1], 1, -12);
+  assert.ok(Math.abs(video.volume - 0.501) < 0.004);
+  video.muted = true;
+  env.dispatchDocument('volumechange', { target: video });
+  env.dispatchDocument('playing', { target: video });
+  assert.equal(video.muted, true);
+  assert.equal(streams[1].audio.readyState, 'ended');
+});
+
+test('自動響度保留 X 同來源重入守衛，平台持續回寫後停止對抗', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 100 }, {
+    audio, hostname: 'x.com', simulateMediaEvents: true, replayPlayingAfterPlatformWrite: true,
+  });
+  const video = new env.FakeVideoElement();
+  const streams = audio.prepare(video);
+  video.paused = false;
+  video.nativeMuted = true;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(streams[0], 1, -6);
+  env.flushMediaEvents(20);
+  assert.ok(video.volume < 0.3);
+  assert.equal(streams.length, 1);
+  env.setPlatformMediaState({ volume: 0.9, muted: true });
+  video.volume = 0.7;
+  env.flushMediaEvents(20);
+  assert.equal(video.muted, true);
+  assert.equal(video.volume, 0.9);
+  assert.equal(streams[0].audio.readyState, 'ended');
+  assert.equal(env.settingsWrites.length, 0);
 });
