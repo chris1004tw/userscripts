@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         替換字體為 AppleGothic
 // @namespace    https://chris.taipei
-// @version      0.4.19
+// @version      0.4.20
 // @description  將網頁一般文字改為 AppleGothic，保留程式碼、常見等寬文字與圖示的原始字體
 // @author       chris1004tw
 // @match        *://*/*
@@ -14,7 +14,7 @@
 // @downloadURL  https://github.com/chris1004tw/userscripts/raw/main/force-fonts-applegothic.user.js
 // ==/UserScript==
 // Co-authored with Claude Opus 4.6 Thinking
-// Co-authored with ChatGPT 5.6 Sol Ultra
+// Co-authored with GPT 6.3 Astra Ultra
 // 維護索引：README.md「維護索引」
 
 (function () {
@@ -172,6 +172,10 @@
                 font-family: ${TARGET_FONT} !important;
             }
 
+            /* QDS 在平台容器組合字型速記；在同一層換掉品牌字型，Shadow DOM 才會繼承新值。 */
+            body:is(.qds-platform-desktop, .qds-platform-mobile) {
+                --qds-font-family-brand: ${TARGET_FONT} !important;
+            }
 
             /* 商品頁可能先顯示 ligature 才初始化 se-icon；此時宿主不能繼承一般文字字型。 */
             ${SE_PRODUCT_ICON} {

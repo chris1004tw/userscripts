@@ -96,6 +96,8 @@ test('Given 一般文字，When 產生 CSS，Then 優先使用 AppleGothic 並�
   const css = environment.styles[0];
 
   assert.ok(css.includes(`font-family: ${TARGET_FONT} !important`));
+  assert.ok(css.includes(`--qds-font-family-brand: ${TARGET_FONT} !important`));
+  assert.doesNotMatch(css, /--qds-font-family-(?:monospace|system)\s*:/);
   assert.doesNotMatch(css, /font-family:\s*AppleGothicSC,\s*AppleGothic/);
 });
 
