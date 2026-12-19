@@ -98,4 +98,4 @@
 - 社群媒體影片音量鎖定原始版本由 [ttoan12](https://github.com/ttoan12/social-network-video-volume-fix) 開發
 - NCC 驗證碼辨識使用 [Tesseract.js](https://github.com/naptha/tesseract.js) 7.0.0，在瀏覽器本機執行 OCR
 
-程式碼主要由 Claude Opus 4.6 Thinking、GPT-5.6 Sol 協助完成。
+程式碼主要由 GPT 6.3 Astra、Opus 4.6 協助完成。
