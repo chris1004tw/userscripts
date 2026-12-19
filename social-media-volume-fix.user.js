@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         社群媒體影片音量鎖定
 // @namespace    https://chris.taipei
-// @version      0.1.6
+// @version      0.1.7
 // @description  自動平衡 Facebook、Instagram、Threads、X 影片響度，可用快捷鍵調整目標響度與備用音量
 // @author       chris1004tw
 // @match        https://*.facebook.com/*
@@ -33,7 +33,8 @@
   var pageHostname = browserWindow.location.hostname;
   var isXSite = pageHostname === 'x.com' || pageHostname.endsWith('.x.com');
   var isThreadsSite = pageHostname === 'threads.com' || pageHostname.endsWith('.threads.com');
-  var threadsCorsVideos = isThreadsSite ? new WeakSet() : null;
+  var isFacebookSite = pageHostname === 'facebook.com' || pageHostname.endsWith('.facebook.com');
+  var corsVideos = isThreadsSite || isFacebookSite ? new WeakSet() : null;
   var volDesc = Object.getOwnPropertyDescriptor(browserWindow.HTMLMediaElement.prototype, 'volume');
   var mutDesc = Object.getOwnPropertyDescriptor(browserWindow.HTMLMediaElement.prototype, 'muted');
   if (!volDesc || !mutDesc) return;
@@ -508,11 +509,16 @@
     return node instanceof browserWindow.HTMLVideoElement;
   }
 
+  /** @returns {boolean} 每次按目前路徑辨識 Facebook 限動播放器，排除建立限動等頁面。 */
+  function isFacebookStory() {
+    return isFacebookSite && /^\/stories\/\d+(?:\/|$)/.test(browserWindow.location.pathname);
+  }
+
   /**
    * @param {string} src 瀏覽器解析的影片網址，可能含 CDN 簽章。
    * @returns {boolean} 僅允許 HTTPS 預設連接埠的 fbcdn.net 子網域及直接 MP4 路徑。
    */
-  function isThreadsCdnMp4(src) {
+  function isFbcdnMp4(src) {
     if (!src) return false;
     try {
       var url = new URL(src);
@@ -524,25 +530,26 @@
   }
 
   /**
-   * @param {HTMLVideoElement} video 新增或更換來源的 Threads 影片。
+   * @param {HTMLVideoElement} video 新增或更換來源的 Threads 或 Facebook 影片。
    * @returns {void} 在選定來源前要求匿名 CORS，不重寫 src 或重載。換源時只撤銷自己的設定。
    */
-  function prepareThreadsCors(video) {
+  function prepareVideoCors(video) {
     if (!video.isConnected) return;
-    var owned = threadsCorsVideos.has(video);
+    var owned = corsVideos.has(video);
     if (owned && video.getAttribute('crossorigin') !== 'anonymous') {
-      threadsCorsVideos.delete(video);
+      corsVideos.delete(video);
       return;
     }
-    if (!owned && (video.currentSrc || video.readyState !== 0 || video.hasAttribute('crossorigin'))) return;
-    var wanted = !video.srcObject && isThreadsCdnMp4(video.src);
+    var allowed = isThreadsSite || isFacebookStory();
+    if (!owned && (!allowed || video.currentSrc || video.readyState !== 0 || video.hasAttribute('crossorigin'))) return;
+    var wanted = allowed && !video.srcObject && isFbcdnMp4(video.src);
     if (wanted === owned) return;
     if (wanted) {
       video.crossOrigin = 'anonymous';
-      threadsCorsVideos.add(video);
+      corsVideos.add(video);
     } else {
       video.removeAttribute('crossorigin');
-      threadsCorsVideos.delete(video);
+      corsVideos.delete(video);
     }
   }
 
@@ -597,7 +604,7 @@
    * @returns {void} 同步設定並按需量測。
    */
   function syncVideo(video, forceMuted) {
-    if (isThreadsSite) prepareThreadsCors(video);
+    if (corsVideos) prepareVideoCors(video);
     // X 只允許手動指令解除已開始播放的影片；不碰預載影片或重開自動解除額度。
     var unmute = forceMuted && (!isXSite || (!video.paused && xUnmuteAttemptedVideos.has(video)));
     if (forceMuted) volumeChangeCorrectionStates.delete(video);
@@ -914,6 +921,7 @@
 
   // Map 同時提供根節點 FIFO、去重與下一個兄弟的快照；堆疊讓已展開的子樹優先完成。
   var MAX_VIDEO_NODES_PER_FRAME = 100;
+  var scanBudget = MAX_VIDEO_NODES_PER_FRAME;
   /** @type {Map<Element, Element|null>} */
   var queuedNodes = new Map();
   var activeNodes = [];
@@ -943,11 +951,11 @@
     }
   }
 
-  /** @returns {void} 每幀最多探索 100 個元素，寬、深子樹共用同一預算。 */
-  function processVideoScanQueue() {
-    videoScanFrameId = undefined;
+  /** @returns {void} 限動提早處理的節點與一般逐幀掃描共用同一份額度。 */
+  function scanQueuedVideos() {
     var roots = queuedNodes.keys();
-    for (var i = 0; i < MAX_VIDEO_NODES_PER_FRAME && queuedNodes.size; i++) {
+    while (scanBudget && queuedNodes.size) {
+      scanBudget--;
       var node = activeNodes.pop() || roots.next().value;
       var sibling = queuedNodes.get(node);
       queuedNodes.delete(node);
@@ -957,6 +965,13 @@
       var child = node.firstElementChild;
       if (child) enqueueVideoScanNode(child, child.nextElementSibling, true);
     }
+  }
+
+  /** @returns {void} 用完本幀剩餘額度，再為下一幀重設預算。 */
+  function processVideoScanQueue() {
+    videoScanFrameId = undefined;
+    if (queuedNodes.size) scanQueuedVideos();
+    scanBudget = MAX_VIDEO_NODES_PER_FRAME;
     scheduleVideoScan();
   }
 
@@ -967,7 +982,7 @@
   function queueAddedVideoNode(node) {
     if (node.nodeType !== 1 || !node.isConnected || node === volumeOsd?.panel) return;
     if (isVideoElement(node)) {
-      if (isThreadsSite) prepareThreadsCors(node);
+      if (corsVideos) prepareVideoCors(node);
     } else if (node.firstChild === null) return;
     enqueueVideoScanNode(node);
   }
@@ -985,8 +1000,8 @@
     var removed = false;
     for (var record of records) {
       if (record.type === 'attributes') {
-        // 只有 Threads 監聽 src，必須在 no-cors 請求送出前處理。
-        if (isVideoElement(record.target)) prepareThreadsCors(record.target);
+        // 直接換源必須在瀏覽器選定載入模式前處理。
+        if (isVideoElement(record.target)) prepareVideoCors(record.target);
         continue;
       }
       if (record.removedNodes?.length) {
@@ -999,9 +1014,11 @@
       for (var video of meters.keys()) if (!video.isConnected) stopMeter(video);
     }
     scheduleVideoScan();
+    // 整個限動播放器一起插入時，子影片沒有獨立的 src 通知，等到 rAF 可能已送出請求。
+    if (queuedNodes.size && scanBudget && isFacebookStory()) scanQueuedVideos();
   });
 
-  videoObserver.observe(document, isThreadsSite
+  videoObserver.observe(document, corsVideos
     ? { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] }
     : { childList: true, subtree: true });
 

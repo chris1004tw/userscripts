@@ -465,7 +465,7 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
     ...environmentOptions.audio?.api,
     innerWidth: 1280,
     innerHeight: 720,
-    location: { hostname: environmentOptions.hostname ?? 'www.facebook.com' },
+    location: { hostname: environmentOptions.hostname ?? 'www.facebook.com', pathname: '/' },
     HTMLMediaElement: FakeMediaElement,
     HTMLVideoElement: FakeVideoElement,
     MutationObserver: FakeMutationObserver,
@@ -587,6 +587,7 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
     getSavedSettings: () => ({ ...savedSettings }),
     promptDefaults,
     body: documentStub.body,
+    location: pageWindow.location,
     wheel(target, options = {}, layers = [target]) {
       hitStack = layers;
       const event = {
@@ -773,7 +774,88 @@ test('Threads 自動響度在第一個 src 通知就啟用匿名 CORS，不改�
   assert.equal(env.getSavedSettings().targetLufs, -17);
 });
 
-test('僅限 Threads 頂層及 HTTPS CDN 的 MP4，不處理其他主機、圖片、串流或偽裝網址', () => {
+const FB_STORY_MP4 = 'https://video.ftpe8-1.fna.fbcdn.net/o1/v/clip.mp4?sig=a%2Fb%3D&part=2#t=5';
+
+test('Facebook 從動態牆進入限動後，直連 MP4 可調 LUFS，改備用音量不影響已量測的影片', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ volume: 100 }, { audio });
+  const video = new env.FakeVideoElement();
+  env.addCurrentVideo(video);
+  video.readyState = 0;
+  env.changeSrc(video, FB_STORY_MP4);
+  assert.equal(video.crossOrigin, null);
+  env.location.pathname = '/stories/170300091126641/first/';
+  env.changeSrc(video, FB_STORY_MP4 + '1');
+  assert.equal(video.crossOrigin, 'anonymous');
+  assert.equal(video.src, FB_STORY_MP4 + '1');
+  const streams = audio.prepare(video);
+  Object.assign(video, { currentSrc: video.src, paused: false, readyState: 4 });
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(streams[0], 1, -6);
+  env.wheel(video, { deltaY: 100 });
+  assert.match(env.body.textContent, /-19 LUFS.*自動調整中/);
+  playTone(streams[0], 1, -6);
+  assert.ok(Math.abs(video.volume - 0.224) < 0.004);
+  const measured = video.volume;
+  env.wheel(video, { altKey: true, deltaY: 100 });
+  env.advanceTime(300);
+  assert.equal(video.volume, measured);
+  assert.equal(env.getSavedSettings().volume, 95);
+
+  env.location.pathname = '/reel/123/';
+  env.changeSrc(video, FB_STORY_MP4);
+  assert.equal(video.crossOrigin, null, '離開限動後重用影片節點，不沿用腳本加的匿名設定');
+});
+
+test('Facebook 限動整個播放器一起插入時，在選定來源前準備音軌，同一幀多批通知共用掃描額度', () => {
+  const env = createEnvironment({}, { hostname: 'm.facebook.com' });
+  env.location.pathname = '/stories/123/';
+  const videos = Array.from({ length: 110 }, () =>
+    Object.assign(new env.FakeVideoElement(), { readyState: 0, src: FB_STORY_MP4 }));
+  for (const group of [videos.slice(0, 60), videos.slice(60)]) {
+    const wrapper = new env.FakeElement([new env.FakeElement(group)]);
+    env.observers[0].emit([{ addedNodes: [wrapper] }]);
+  }
+  assert.equal(videos[0].crossOrigin, 'anonymous');
+  assert.equal(videos.filter(video => video.crossOrigin).length, 96, '四個容器和 96 支影片共用 100 個節點');
+  assert.equal(env.getSubtreeQueryCount(), 0);
+  env.drainAnimationFrames();
+  assert.ok(videos.every(video => video.crossOrigin === 'anonymous'));
+});
+
+test('Facebook 限動只處理新載入的 CDN MP4，不改站方設定、既有播放、串流或其他頁面', () => {
+  for (const hostname of ['facebook.com', 'facebook.com.example', 'notfacebook.com', 'www.instagram.com']) {
+    const env = createEnvironment({}, { hostname });
+    for (const pathname of ['/watch/', '/stories/create/', '/reel/123/', '/stories/123/']) {
+      env.location.pathname = pathname;
+      const video = new env.FakeVideoElement();
+      video.readyState = 0;
+      env.changeSrc(video, FB_STORY_MP4);
+      const allowed = hostname === 'facebook.com' && pathname === '/stories/123/';
+      assert.equal(video.crossOrigin, allowed ? 'anonymous' : null, hostname + pathname);
+    }
+  }
+  const env = createEnvironment();
+  env.location.pathname = '/stories/123/';
+  for (const state of [{ currentSrc: FB_STORY_MP4, readyState: 4 }, { srcObject: {} },
+    { crossOrigin: 'use-credentials' }, { crossOrigin: '' }, { isConnected: false }]) {
+    const video = Object.assign(new env.FakeVideoElement(), { readyState: 0 }, state);
+    env.changeSrc(video, FB_STORY_MP4);
+    assert.equal(video.crossOrigin, state.crossOrigin ?? null);
+  }
+  const video = new env.FakeVideoElement();
+  video.readyState = 0;
+  env.changeSrc(video, FB_STORY_MP4);
+  env.changeSrc(video, 'https://video.fbcdn.net.example/clip.mp4');
+  assert.equal(video.crossOrigin, null);
+  env.changeSrc(video, FB_STORY_MP4);
+  video.crossOrigin = 'use-credentials';
+  env.changeSrc(video, 'blob:https://www.facebook.com/next');
+  assert.equal(video.crossOrigin, 'use-credentials');
+});
+
+test('Threads 以外的一般頁面不準備 CORS，僅接受 HTTPS CDN 的 MP4，不處理圖片、串流或偽裝網址', () => {
   for (const hostname of ['threads.com', 'm.threads.com', 'notthreads.com', 'threads.com.example',
     'www.facebook.com', 'www.instagram.com', 'x.com']) {
     const env = createEnvironment({}, { hostname });
