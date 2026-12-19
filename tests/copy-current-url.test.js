@@ -280,6 +280,7 @@ function createBrowserEnvironment(url) {
     documentElement,
     head,
     body,
+    get URL() { return window.location.href; },
     createElement,
     createElementNS: (_namespace, tagName) => createElement(tagName),
     getElementById: (id) => {
@@ -733,4 +734,22 @@ test('Yahoo 多篇文章分享 UUID 衝突時不猜測文章', () => {
   }
   triggerTrustedCopyShortcut(environment);
   assert.equal(environment.clipboardWrites.at(-1).value, url);
+});
+
+test('複製以目前文件網址為準，不使用 sandbox 的舊 location', async () => {
+  const oldUrl = 'https://www.youtube.com/watch?v=95yD3cmqCXg';
+  const environment = runCopyUrlScript(oldUrl);
+  let currentUrl = oldUrl;
+  Object.defineProperty(environment.document, 'URL', { get: () => currentUrl });
+  for (const url of [
+    'https://www.youtube.com/watch?v=6QVNYwnmOiU',
+    'https://www.youtube.com/watch?v=6QVNYwnmOiU&t=42#chapter',
+    oldUrl,
+  ]) {
+    currentUrl = url;
+    triggerTrustedCopyShortcut(environment);
+    await Promise.resolve();
+    assert.equal(environment.clipboardWrites.at(-1).value, url);
+    assert.equal(environment.document.body.children.at(-1).children[1].textContent, url);
+  }
 });

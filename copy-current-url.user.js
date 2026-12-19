@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         複製當前網址
 // @namespace    https://chris.taipei
-// @version      0.4.7
+// @version      0.4.8
 // @description  按下 Ctrl+Shift+C 複製當前網址（X/Twitter、Amazon.co.jp、PChome、Shopee 與 Yahoo 新聞網址轉換）
 // @author       chris1004tw
 // @match        *://*/*
@@ -294,7 +294,8 @@
      * 副作用：呼叫 GM_setClipboard，並非同步建立頁面通知。
      */
     function copyCurrentUrl() {
-        let url = window.location.href;
+        // 從目前文件即時讀取，避免依賴 userscript window 的 Location 包裝。
+        let url = document.URL;
         let notificationTitle = '已複製網址！';
 
         if (isXTwitter()) {
