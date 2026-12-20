@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         社群媒體影片音量鎖定
 // @namespace    https://chris.taipei
-// @version      0.1.7
+// @version      0.1.8
 // @description  自動平衡 Facebook、Instagram、Threads、X 影片響度，可用快捷鍵調整目標響度與備用音量
 // @author       chris1004tw
 // @match        https://*.facebook.com/*
@@ -104,7 +104,7 @@
   /** @param {number} pct 備用百分比。 @returns {number} 低音量區間較精細的媒體音量。 */
   function ease(pct) { return (pct / 100) ** 2; }
 
-  // 響度量測：AudioWorklet 和原生音訊幀共用 K 加權。
+  // 響度量測：各音訊來源共用 K 加權。
   /**
    * ITU-R BS.1770-5 Annex 1 的 K 加權。用 libebur128 的頻率與 Q 參數做雙線性轉換，
    * 不能將 48 kHz 係數直接套在 44.1 kHz 音軌上。此函式也會載入 AudioWorklet。
@@ -230,14 +230,35 @@
     }
   }
 
+  /**
+   * @param {object} meter 只讀取音軌副本的量測工作。
+   * @param {AudioContext} context 已啟動的共用環境。
+   * @returns {void} X 禁止 blob Worklet 且沒有原生音訊幀時，透過無輸出的緩衝區量測。
+   */
+  function readAudioBuffers(meter, context) {
+    // Gecko 的擷取音軌未必回報聲道數；discrete 避免把單聲道複製兩次而高估 3 LU。
+    var count = meter.track.getSettings?.().channelCount || 2;
+    if (count > 6) return failMeter(meter);
+    var node = meter.bufferNode = context.createScriptProcessor(4096, count, 0);
+    node.channelInterpretation = 'discrete';
+    // Gecko 的 Xray 包裝禁止逐筆讀取頁面 TypedArray，改用腳本自己的可重用緩衝區。
+    var channels = Array.from({ length: count }, () => new Float32Array(node.bufferSize));
+    var measure = createPowerMeter(context.sampleRate, power => adjustLoudness(meter, power));
+    node.onaudioprocess = function ({ inputBuffer }) {
+      for (var i = 0; i < count; i++) inputBuffer.copyFromChannel(channels[i], i);
+      measure(channels, inputBuffer.length);
+    };
+    meter.source.connect(node);
+  }
+
   /** @type {Map<HTMLVideoElement, object>} 只強引用正在啟動或量測的播放工作。 */
   var meters = new Map();
   var unavailableVideos = new WeakSet();
   var audioEngine;
   var processorBlob;
-  // X 不允許 blob 模組；支援直接讀取音訊幀時，不在該站要求載入 AudioWorklet。
-  var useAudioFrames = !browserWindow.AudioContext || !browserWindow.AudioWorkletNode ||
-    (isXSite && !!browserWindow.MediaStreamTrackProcessor);
+  // X 禁止載入 blob Worklet。優先使用原生音訊幀，沒有此 API 時保留 Web Audio 路徑。
+  var useAudioFrames = !browserWindow.AudioContext ||
+    (isXSite ? !!browserWindow.MediaStreamTrackProcessor : !browserWindow.AudioWorkletNode);
   var pageHidden = false;
   var ATTACK = 1 - Math.exp(-0.1 / 0.1);
   var RELEASE = 1 - Math.exp(-0.1 / 2);
@@ -285,6 +306,7 @@
     clearTimeout(meter.timer);
     meter.reader?.cancel();
     meter.source?.disconnect();
+    if (meter.bufferNode) meter.bufferNode.onaudioprocess = null;
     if (meter.node) {
       meter.node.port.onmessage = meter.node.onprocessorerror = null;
       meter.node.port.close();
@@ -401,6 +423,7 @@
       var context = audioEngine.context;
       if (live) stream = new browserWindow.MediaStream([meter.track]);
       meter.source = context.createMediaStreamSource(stream);
+      if (audioEngine.useBuffers) return readAudioBuffers(meter, context);
       meter.node = new browserWindow.AudioWorkletNode(context, 'vvf-lufs', { numberOfOutputs: 0 });
       meter.node.onprocessorerror = failed;
       meter.node.port.onmessage = function (event) { adjustLoudness(meter, event.data); };
@@ -462,7 +485,7 @@
 
   /**
    * @param {HTMLVideoElement} video 正在播放的影片。
-   * @returns {void} 按需建立音訊幀讀取器或共用的 AudioWorklet 環境。
+   * @returns {void} 按需建立音訊幀讀取器或共用的 Web Audio 環境。
    */
   function startMeter(video) {
     if (meters.has(video) || unavailableVideos.has(video) ||
@@ -477,7 +500,12 @@
     }
     try {
       var context = new browserWindow.AudioContext({ sinkId: { type: 'none' } });
-      var engine = audioEngine = { context };
+      var engine = audioEngine = { context, useBuffers: isXSite && !!context.createScriptProcessor };
+      context.onstatechange = () => activateAnalysis(engine);
+      if (engine.useBuffers) {
+        engine.ready = true;
+        return activateAnalysis(engine);
+      }
       if (!context.audioWorklet) return handleModuleFailure(engine);
       // 模組內容不變；每個 context 仍獨立建立及釋放 URL。
       processorBlob ??= new browserWindow.Blob([
@@ -485,7 +513,6 @@
       ], { type: 'text/javascript' });
       engine.url = browserWindow.URL.createObjectURL(processorBlob);
       engine.timer = setTimeout(() => failAnalysis(engine), 3000);
-      context.onstatechange = () => activateAnalysis(engine);
       context.audioWorklet.addModule(engine.url).then(() => {
         if (audioEngine !== engine) return;
         releaseModule(engine);

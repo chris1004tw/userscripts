@@ -40,6 +40,11 @@ function createAudioRig({ suspended = false, blockModule = false } = {}) {
       };
     }
 
+    createScriptProcessor(bufferSize, inputChannels, outputChannels) {
+      assert.equal(outputChannels, 0, '量測副本不得產生播放輸出');
+      return { bufferSize, inputChannels };
+    }
+
     async resume() {
       this.state = 'running';
       this.onstatechange?.();
@@ -107,18 +112,34 @@ function createAudioRig({ suspended = false, blockModule = false } = {}) {
   };
 }
 
-/** 按實際 rendering quantum 分割 48 kHz 測試音，故意讓 100ms 邊界落在區塊內。 */
+/** 依 AudioWorklet 或音訊緩衝區的大小切分 48 kHz 測試音，讓 100ms 邊界落在區塊內。 */
 function playTone(stream, seconds, peakDb, frequency = 1000, channels = [1, 1]) {
   const amplitude = 10 ** (peakDb / 20);
   const frames = Math.round(seconds * 48000);
-  const pcm = channels.map(() => new Float32Array(128));
-  for (let offset = 0; offset < frames; offset += 128) {
-    const count = Math.min(128, frames - offset);
+  const node = stream.node;
+  const size = node.bufferSize ?? 128;
+  const pcm = channels.map(() => new Float32Array(size));
+  for (let offset = 0; offset < frames; offset += size) {
+    const count = Math.min(size, frames - offset);
     for (let i = 0; i < count; i++) {
       const sample = amplitude * Math.sin(2 * Math.PI * frequency * (offset + i) / 48000);
       for (let c = 0; c < channels.length; c++) pcm[c][i] = sample * channels[c];
     }
-    stream.node.processor.process([count === 128 ? pcm : pcm.map(row => row.subarray(0, count))]);
+    if (node.bufferSize) {
+      // Gecko 隔離環境只允許把樣本複製到腳本自己的陣列。
+      const inputBuffer = {
+        length: count,
+        copyFromChannel(destination, i) {
+          assert.ok(i < node.inputChannels);
+          const source = pcm[i] ?? (node.channelInterpretation === 'discrete' ? null : pcm[0]);
+          if (source) destination.set(source);
+          else destination.fill(0);
+        },
+      };
+      node.onaudioprocess({ inputBuffer });
+    } else {
+      node.processor.process([count === size ? pcm : pcm.map(row => row.subarray(0, count))]);
+    }
   }
 }
 
@@ -2080,6 +2101,46 @@ test('X 的原生音訊幀與禁止 Worklet 的頁面共用響度校準，換源
     assert.equal(frames.desiredSize, 0);
     assert.equal(env.settingsWrites.length, 0);
   }
+});
+
+test('X 不允許 Worklet 且瀏覽器沒有音訊幀 API 時，仍能量測反相立體聲並用滾輪調整 LUFS', async () => {
+  const audio = createAudioRig({ blockModule: true, suspended: true });
+  const env = createEnvironment({ volume: 100 }, { audio, hostname: 'x.com' });
+  const video = new env.FakeVideoElement();
+  const streams = audio.prepare(video);
+  env.addCurrentVideo(video);
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  assert.equal(streams.length, 0, '瀏覽器尚未允許音訊前不擷取');
+  env.dispatchDocument('pointerdown', { isTrusted: true });
+  await settleAudio();
+  assert.equal(streams.length, 1);
+  const stream = streams[0];
+  playTone(stream, 1, -6, 1000, [1, -1]);
+  assert.ok(Math.abs(video.volume - 0.251) < 0.004);
+  env.wheel(video, { deltaY: 100 });
+  assert.match(env.body.textContent, /-19 LUFS.*自動調整中/);
+  playTone(stream, 1, -6, 1000, [1, -1]);
+  assert.ok(Math.abs(video.volume - 0.224) < 0.004);
+  const measured = video.volume;
+  env.wheel(video, { altKey: true, deltaY: 100 });
+  env.advanceTime(300);
+  assert.equal(video.volume, measured);
+  assert.deepEqual(env.getSavedSettings(), { volume: 95, muted: false, targetLufs: -19 });
+
+  env.dispatchDocument('emptied', { target: video });
+  assert.equal(video.volume, 0.95 ** 2);
+  assert.equal(stream.node.onaudioprocess, null);
+  assert.equal(stream.disconnected, true);
+  assert.equal(stream.audio.readyState, 'ended');
+  assert.equal(audio.contexts[0].state, 'closed');
+
+  env.dispatchDocument('playing', { target: video });
+  env.dispatchDocument('keydown', { isTrusted: true });
+  await settleAudio();
+  playTone(streams[1], 1, -6, 1000, [1]);
+  assert.ok(Math.abs(video.volume - 0.317) < 0.004, '聲道數不明時不得將單聲道音量計入兩次');
 });
 
 test('X 同來源暫停再播放時恢復量測，但不重複解除平台靜音', async () => {
