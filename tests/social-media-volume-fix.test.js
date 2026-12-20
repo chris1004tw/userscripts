@@ -170,6 +170,7 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
     muted: false,
     ...initialSettings,
   };
+  let debugEnabled = environmentOptions.debugEnabled ?? false;
   let nextMenuId = 1;
   let nextTimerId = 1;
   let nextFrameId = 1;
@@ -568,10 +569,15 @@ function createEnvironment(initialSettings = {}, environmentOptions = {}) {
     requestAnimationFrame: pageWindow.requestAnimationFrame,
     cancelAnimationFrame: pageWindow.cancelAnimationFrame,
     Date: FakeDate,
-    GM_getValue() {
+    GM_getValue(key) {
+      if (key === 'vvf_debug_overlay') return debugEnabled;
       return { ...savedSettings };
     },
     GM_setValue(key, value) {
+      if (key === 'vvf_debug_overlay') {
+        debugEnabled = value;
+        return;
+      }
       assert.equal(key, 'vvf_settings');
       savedSettings = { ...value };
       settingsWrites.push({ ...value });
@@ -1467,7 +1473,7 @@ test('Shift + M 與選單共用持久靜音設定，保存待存數值並同步�
   assert.deepEqual(env.getSavedSettings(), { targetLufs: -15, volume: 35, muted: false });
   env.menu(/未靜音/).callback();
   assert.equal(env.getSavedSettings().muted, true);
-  assert.equal(env.menuRegistrations.length, 3);
+  assert.equal(env.menuRegistrations.length, 4);
   env.dispatchWindow('pagehide', { persisted: false });
   env.muteShortcut();
   assert.equal(env.settingsWrites.length, 3);
@@ -1717,13 +1723,13 @@ test('預設及舊固定模式都自動量測；保留原百分比作備用，Sh
   }
 });
 
-test('選單僅保留目標、備用音量和靜音三列，調整百分比不改既有響度或解除靜音', () => {
+test('從選單調整備用百分比不改既有響度或解除靜音', () => {
   const env = createEnvironment({ mode: 'lufs', targetLufs: -16, muted: true }, { promptResult: '47' });
   const video = new env.FakeVideoElement();
   env.addCurrentVideo(video);
   env.dispatchDocument('playing', { target: video });
   const ids = env.menuRegistrations.map(item => item.id);
-  assert.equal(ids.length, 3);
+  assert.equal(ids.length, 4);
   const fallback = env.menu(/備用音量：30%.*Shift.*Alt.*滾輪/);
   fallback.callback();
   assert.deepEqual(env.promptDefaults, [30]);
@@ -1777,6 +1783,49 @@ test('備用音量選單讀取待存百分比；取消、非法輸入與離頁�
     ]);
     assert.equal(env.timers.size, 0);
   }
+});
+
+test('偵錯面板呈現實際音量與響度，離頁時停止更新', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({}, { audio });
+  const video = new env.FakeVideoElement();
+  video.paused = false;
+  env.addCurrentVideo(new env.FakeVideoElement());
+  env.addCurrentVideo(video);
+  const streams = audio.prepare(video);
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+
+  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
+  const shortcut = env.muteShortcut({ code: 'KeyD', altKey: true });
+  assert.equal(shortcut.stopped, undefined);
+  env.menu(/^開啟音量偵錯$/).callback();
+  assert.match(env.body.textContent, /備用設定：30% · 目標：-18 LUFS\n狀態：等待量測\n實際音量：9\.0%/);
+  playTone(streams[0], 1, -6);
+  env.advanceTime(100);
+  assert.ok(video.volume > 0.09);
+  assert.ok(env.body.textContent.includes(`狀態：自動調整中\n實際音量：${(video.volume * 100).toFixed(1)}%`));
+  assert.match(env.body.textContent, /最近量測：-6\.0 LUFS/);
+
+  streams[0].audio.onended();
+  env.advanceTime(100);
+  assert.match(env.body.textContent, /狀態：使用備用音量\n實際音量：9\.0% · 未靜音/);
+  env.dispatchWindow('pagehide', { persisted: true });
+  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
+  assert.equal(env.timers.size, 0);
+  env.dispatchWindow('pageshow', { persisted: true });
+  assert.match(env.body.textContent, /音量偵錯/);
+  env.menu(/^關閉音量偵錯$/).callback();
+  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
+  assert.equal(env.timers.size, 0);
+});
+
+test('已開啟的偵錯面板自動顯示，沒有可見影片時也可關閉', () => {
+  const env = createEnvironment({}, { debugEnabled: true });
+  assert.match(env.body.textContent, /沒有可見影片/);
+  env.menu(/^關閉音量偵錯$/).callback();
+  assert.equal(env.body.children.length, 0);
+  assert.equal(env.timers.size, 0);
 });
 
 test('已量測的影片維持自動增益，備用音量只在量測失效後接手', async () => {

@@ -356,6 +356,7 @@
       blocks[(index + 28) % 30] + blocks[(index + 27) % 30]) / 4;
     var shortTerm = meter.count >= 30 ? meter.powerSum / 30 : 0;
     var lufs = -0.691 + 10 * Math.log10(Math.max(momentary, shortTerm));
+    meter.lufs = lufs;
     var gainDb = Math.max(-24, Math.min(0, currentSettings.targetLufs - lufs));
     var target = Math.pow(10, gainDb / 20);
     var previous = meter.volume ?? cachedVolume;
@@ -899,6 +900,90 @@
     toggleMute();
   }
 
+  // 即時偵錯；關閉時不掃描影片、不安排更新。
+  var DEBUG_KEY = 'vvf_debug_overlay';
+  var debugEnabled = GM_getValue(DEBUG_KEY, false) === true;
+  var debugPanel;
+  var debugTimer;
+  var debugMenuId;
+
+  /** @returns {HTMLVideoElement|undefined} 優先顯示播放中、於可視區域面積最大的影片。 */
+  function findDebugVideo() {
+    var best;
+    var bestScore = 0;
+    var viewportArea = browserWindow.innerWidth * browserWindow.innerHeight;
+    for (var video of document.querySelectorAll('video')) {
+      var rect = video.getBoundingClientRect();
+      var width = Math.min(browserWindow.innerWidth, rect.right) - Math.max(0, rect.left);
+      var height = Math.min(browserWindow.innerHeight, rect.bottom) - Math.max(0, rect.top);
+      if (width <= 0 || height <= 0) continue;
+      var score = width * height + (video.paused || video.ended ? 0 : viewportArea);
+      if (score > bestScore) {
+        best = video;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  /** @returns {void} 顯示實際媒體音量、響度及量測階段，不改變播放。 */
+  function updateDebugOverlay() {
+    if (!debugEnabled || pageHidden || !document.body) return;
+    if (!debugPanel) {
+      debugPanel = document.createElement('pre');
+      debugPanel.setAttribute('aria-label', '音量偵錯');
+      debugPanel.style.cssText = 'all:initial;position:fixed;inset:auto auto 12px 12px;margin:0;' +
+        'z-index:2147483647;pointer-events:none;white-space:pre-wrap;overflow-wrap:anywhere;' +
+        'max-width:calc(100vw - 50px);padding:8px 12px;border:0;border-radius:8px;' +
+        'background:rgba(16,18,24,.92);color:white;font:12px/1.45 ui-monospace,monospace;';
+      document.body.appendChild(debugPanel);
+      if (debugPanel.showPopover) {
+        debugPanel.popover = 'manual';
+        debugPanel.showPopover();
+      }
+    }
+    var text = '音量偵錯\n備用設定：' + currentSettings.volume + '% · 目標：' +
+      currentSettings.targetLufs + ' LUFS';
+    var video = findDebugVideo();
+    if (video) {
+      var meter = meters.get(video);
+      var gain = meter?.volume ?? cachedVolume;
+      var state = video.seeking ? '跳轉中' : video.ended ? '播放結束' : video.paused ? '暫停' :
+        meter ? (meter.volume === undefined ? '等待量測' : '自動調整中') : '使用備用音量';
+      text += '\n狀態：' + state + '\n實際音量：' + (volDesc.get.call(video) * 100).toFixed(1) +
+        '% · ' + (mutDesc.get.call(video) ? '已靜音' : '未靜音') +
+        '\n增益：' + (gain * 100).toFixed(1) +
+        '% · 最近量測：' + (meter?.lufs === undefined ? '—' : meter.lufs.toFixed(1) + ' LUFS');
+    } else {
+      text += '\n沒有可見影片';
+    }
+    if (debugPanel.textContent !== text) debugPanel.textContent = text;
+    debugTimer = setTimeout(updateDebugOverlay, 100);
+  }
+
+  /** @returns {void} 移除面板並停止更新，保留開關設定。 */
+  function stopDebugOverlay() {
+    clearTimeout(debugTimer);
+    debugTimer = undefined;
+    debugPanel?.remove();
+    debugPanel = undefined;
+  }
+
+  /** @returns {void} 更新偵錯選單指令而不新增重複項目。 */
+  function registerDebugMenu() {
+    var label = (debugEnabled ? '關閉' : '開啟') + '音量偵錯';
+    debugMenuId = GM_registerMenuCommand(label, toggleDebugOverlay, debugMenuId != null ? { id: debugMenuId } : undefined);
+  }
+
+  /** @returns {void} 保存偵錯開關，並立即顯示或移除面板。 */
+  function toggleDebugOverlay() {
+    debugEnabled = !debugEnabled;
+    GM_setValue(DEBUG_KEY, debugEnabled);
+    registerDebugMenu();
+    if (debugEnabled) updateDebugOverlay();
+    else stopDebugOverlay();
+  }
+
   // Tampermonkey 選單
   var menuRows = [
     {
@@ -1007,7 +1092,7 @@
    * @returns {void} 空容器後續插入影片會另有通知，不需要預先掃描。
    */
   function queueAddedVideoNode(node) {
-    if (node.nodeType !== 1 || !node.isConnected || node === volumeOsd?.panel) return;
+    if (node.nodeType !== 1 || !node.isConnected || node === volumeOsd?.panel || node === debugPanel) return;
     if (isVideoElement(node)) {
       if (corsVideos) prepareVideoCors(node);
     } else if (node.firstChild === null) return;
@@ -1058,6 +1143,7 @@
     if (!event.persisted) videoScanStopped = true;
     flushWheelVolume();
     removeVolumeOsd();
+    stopDebugOverlay();
     for (var video of meters.keys()) stopMeter(video, event.persisted);
     if (event.persisted) return;
     videoObserver.disconnect();
@@ -1080,6 +1166,7 @@
     if (!event.persisted) return;
     pageHidden = false;
     document.querySelectorAll('video').forEach(startMeter);
+    updateDebugOverlay();
   }
 
   for (var type of mediaEvents) document.addEventListener(type, handleMediaStateChange, true);
@@ -1090,8 +1177,15 @@
   browserWindow.addEventListener('pageshow', restoreAnalysis);
 
   registerMenu(currentSettings);
+  registerDebugMenu();
 
   if (document.readyState === 'loading') {
-    window.addEventListener('DOMContentLoaded', () => syncToPage(getSettings()), { once: true });
-  } else syncToPage(currentSettings);
+    window.addEventListener('DOMContentLoaded', () => {
+      syncToPage(getSettings());
+      if (!debugPanel) updateDebugOverlay();
+    }, { once: true });
+  } else {
+    syncToPage(currentSettings);
+    updateDebugOverlay();
+  }
 })();
