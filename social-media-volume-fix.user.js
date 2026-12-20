@@ -2,7 +2,7 @@
 // @name         社群媒體影片音量鎖定
 // @namespace    https://chris.taipei
 // @version      0.1.8
-// @description  自動平衡 Facebook、Instagram、Threads、X 影片響度，可用快捷鍵調整目標響度與備用音量
+// @description  自動平衡 Facebook、Instagram、Threads、X 影片響度，可用快捷鍵調整播放音量
 // @author       chris1004tw
 // @match        https://*.facebook.com/*
 // @match        https://*.instagram.com/*
@@ -20,8 +20,7 @@
 // Co-authored with ChatGPT 6.3 Astra Ultra
 // 維護索引：README.md「維護索引」
 // 原始版本由 ttoan12 開發 (https://github.com/ttoan12/social-network-video-volume-fix)
-// 使用方式：影片上 Shift + 滾輪調整目標響度，Shift + Alt + 滾輪調整備用音量。
-// Shift + M 切換預設靜音。等待或無法量測時才使用備用音量。
+// 使用方式：影片上 Shift + 滾輪調整播放音量。Shift + M 切換預設靜音。
 
 (function () {
   'use strict';
@@ -40,31 +39,27 @@
   if (!volDesc || !mutDesc) return;
 
   // 設定與滾輪合併保存
-  /** @typedef {{volume: number, muted: boolean, targetLufs: number}} VolumeSettings */
+  /** @typedef {{masterVolume: number, muted: boolean, targetLufs: number}} VolumeSettings */
   var MIN_LUFS = -30;
   var MAX_LUFS = -10;
-  /** @type {Set<'volume'|'targetLufs'>} 同一批滾輪可交錯調整兩個欄位，其他設定仍以 GM 為準。 */
-  var pendingKeys = new Set();
   var volumeSaveTimer;
   var currentSettings = getSettings();
-  var cachedVolume = ease(currentSettings.volume);
 
   /** @returns {VolumeSettings} 待存欄位優先，其餘沿用最新的跨頁設定。 */
   function getSettings() {
-    var saved = GM_getValue('vvf_settings', { volume: 30, muted: false });
-    var settings = {
-      volume: saved.volume,
+    var saved = GM_getValue('vvf_settings', { muted: false });
+    return {
+      masterVolume: volumeSaveTimer !== undefined ? currentSettings.masterVolume :
+        Number.isFinite(saved.masterVolume) ? clampLevel(saved.masterVolume, false) : 100,
       muted: saved.muted,
-      targetLufs: Number.isFinite(saved.targetLufs) ? clampLevel(saved.targetLufs, true) : -18
+      targetLufs: Number.isFinite(saved.targetLufs) ? clampLevel(saved.targetLufs, true) : -14
     };
-    for (var key of pendingKeys) settings[key] = currentSettings[key];
-    return settings;
   }
 
   /**
    * @param {number} value 滾輪或選單指定的數值。
    * @param {boolean} isTarget 是否為 LUFS 目標。
-   * @returns {number} 限制在響度目標或備用音量的可調範圍內。
+   * @returns {number} 限制在響度目標或百分比音量的可調範圍內。
    */
   function clampLevel(value, isTarget) {
     return isTarget ? Math.max(MIN_LUFS, Math.min(MAX_LUFS, value)) : Math.max(0, Math.min(100, value));
@@ -76,33 +71,25 @@
    * @returns {void} 寫入設定、同步頁面影片與選單。
    */
   function saveSettings(settings, muteCommand = false) {
-    var fallbackChanged = pendingKeys.has('volume') || settings.volume !== currentSettings.volume;
-    if (pendingKeys.size) {
-      clearTimeout(volumeSaveTimer);
-      pendingKeys.clear();
-    }
+    var masterChanged = volumeSaveTimer !== undefined || settings.masterVolume !== currentSettings.masterVolume;
+    clearTimeout(volumeSaveTimer);
+    volumeSaveTimer = undefined;
     GM_setValue('vvf_settings', settings);
     if (videoScanStopped) return;
     if (muteCommand || settings.muted !== currentSettings.muted) {
       syncToPage(settings, muteCommand);
     } else {
-      // 目標由下一筆量測讀取；調整備用音量不重置已量測的增益、暫時靜音或回寫額度。
+      // 目標由下一筆量測讀取；調整播放音量不重置增益或靜音。
       currentSettings = settings;
-      if (fallbackChanged) {
-        cachedVolume = ease(settings.volume);
-        document.querySelectorAll('video').forEach(applyFallbackVolume);
-      }
+      if (masterChanged) document.querySelectorAll('video').forEach(applyPlaybackVolume);
     }
     registerMenu(settings);
   }
 
-  /** @returns {void} 合併保存兩種滾輪設定。 */
+  /** @returns {void} 保存最後一次滾輪調整的播放音量。 */
   function flushWheelVolume() {
-    if (pendingKeys.size) saveSettings(getSettings());
+    if (volumeSaveTimer !== undefined) saveSettings(getSettings());
   }
-
-  /** @param {number} pct 備用百分比。 @returns {number} 低音量區間較精細的媒體音量。 */
-  function ease(pct) { return (pct / 100) ** 2; }
 
   // 響度量測：各音訊來源共用 K 加權。
   /**
@@ -253,7 +240,17 @@
 
   /** @type {Map<HTMLVideoElement, object>} 只強引用正在啟動或量測的播放工作。 */
   var meters = new Map();
-  var unavailableVideos = new WeakSet();
+  /** @type {WeakMap<HTMLVideoElement, number>} 同一來源暫停量測時保留的播放增益。 */
+  var heldGains = new WeakMap();
+  /** @type {WeakMap<HTMLVideoElement, number>} 無法量測的來源及其直通增益。 */
+  var directGains = new WeakMap();
+  /** @type {Map<HTMLVideoElement, number>} 正在淡入的影片及下一格計時器。 */
+  var directRamps = new Map();
+  var MEASUREMENT_TIMEOUT_MS = 3000;
+  var NORMALIZE_FADE_BLOCKS = 4;
+  var RAMP_STEPS = 6;
+  var RAMP_STEP_MS = 50;
+  var STARTUP_RAMP_STEPS = 30;
   var audioEngine;
   var processorBlob;
   // X 禁止載入 blob Worklet。優先使用原生音訊幀，沒有此 API 時保留 Web Audio 路徑。
@@ -267,7 +264,7 @@
    * @param {HTMLVideoElement} video 目前播放器。
    * @returns {boolean} 只量測仍連線、播放中且未靜音的影片。
    */
-  function canMeasure(video) {
+  function canPlayAudio(video) {
     return !pageHidden && !currentSettings.muted &&
       video.isConnected && !video.paused && !video.ended && !video.seeking &&
       video.readyState >= 3 && !mutDesc.get.call(video);
@@ -278,7 +275,6 @@
    * @returns {void} 模組完成、失敗或最後一支影片離開時釋放暫存 URL。
    */
   function releaseModule(engine) {
-    clearTimeout(engine.timer);
     if (engine.url) browserWindow.URL.revokeObjectURL(engine.url);
     engine.url = null;
   }
@@ -296,14 +292,16 @@
 
   /**
    * @param {HTMLVideoElement} video 結束量測的影片。
-   * @param {boolean} [restore=false] 無法繼續量測時恢復備用音量，不寫入靜音狀態。
+   * @param {boolean} [holdGain=false] 暫停量測時保留目前播放增益，以便同一來源恢復播放。
    * @returns {void} 斷開音訊副本；最後一個工作離開時關閉共用 context。
    */
-  function stopMeter(video, restore) {
+  function stopMeter(video, holdGain) {
     var meter = meters.get(video);
     if (!meter) return;
+    if (holdGain && meter.outputGain !== undefined) heldGains.set(video, meter.outputGain);
     meters.delete(video);
     clearTimeout(meter.timer);
+    clearTimeout(meter.startupTimer);
     meter.reader?.cancel();
     meter.source?.disconnect();
     if (meter.bufferNode) meter.bufferNode.onaudioprocess = null;
@@ -316,20 +314,56 @@
       meter.track.stop();
     }
     if (!meters.size && audioEngine) closeAudioEngine();
-    if (restore && meter.volume !== undefined && video.isConnected &&
-        volDesc.get.call(video) === meter.volume && meter.volume !== cachedVolume) {
-      volDesc.set.call(video, cachedVolume);
-    }
   }
 
   /**
    * @param {object} meter 失敗的工作；舊來源的延遲回呼不能停止新工作。
-   * @returns {void} 本輪播放改用備用音量，不反覆要求已遭拒絕的音軌。
+   * @returns {void} 保留目前增益，轉為直通淡入，不重試失敗的來源。
    */
   function failMeter(meter) {
-    if (meters.get(meter.video) !== meter) return;
-    unavailableVideos.add(meter.video);
-    stopMeter(meter.video, true);
+    var video = meter.video;
+    if (meters.get(video) !== meter) return;
+    if (video.seeking) return stopMeter(video, true);
+    directGains.set(video, meter.outputGain ?? 0);
+    stopMeter(video);
+    rampDirectGain(video);
+  }
+
+  /** @param {HTMLVideoElement} video 要暫停淡入的影片。 @returns {void} 保留目前的直通增益。 */
+  function stopDirectRamp(video) {
+    clearTimeout(directRamps.get(video));
+    directRamps.delete(video);
+  }
+
+  /** @param {HTMLVideoElement} video 無法量測的影片。 @returns {void} 從目前增益淡入到播放音量。 */
+  function rampDirectGain(video) {
+    var start = directGains.get(video);
+    if (start === 1 || directRamps.has(video) || !canPlayAudio(video)) return;
+    var step = 0;
+    /** @returns {void} 更新淡入增益，仍以最新播放音量為上限。 */
+    function tick() {
+      if (!canPlayAudio(video)) return stopDirectRamp(video);
+      step++;
+      directGains.set(video, step === RAMP_STEPS ? 1 : start + (1 - start) * step / RAMP_STEPS);
+      applyPlaybackVolume(video);
+      if (step === RAMP_STEPS) directRamps.delete(video);
+      else directRamps.set(video, setTimeout(tick, RAMP_STEP_MS));
+    }
+    directRamps.set(video, setTimeout(tick, RAMP_STEP_MS));
+  }
+
+  /** @param {object} meter 剛開始播放的量測工作。 @returns {void} 從播放開始淡入，不等待樣本。 */
+  function rampStartupGain(meter) {
+    var video = meter.video;
+    var step = 1;
+    /** @returns {void} 逐步提高音量；取得量測結果後由正式增益接手。 */
+    function tick() {
+      if (!canPlayAudio(video)) return stopMeter(video, true);
+      meter.outputGain = step / STARTUP_RAMP_STEPS;
+      applyPlaybackVolume(video);
+      if (step++ < STARTUP_RAMP_STEPS) meter.startupTimer = setTimeout(tick, RAMP_STEP_MS);
+    }
+    tick();
   }
 
   /**
@@ -340,7 +374,7 @@
   function adjustLoudness(meter, power) {
     var video = meter.video;
     if (meters.get(video) !== meter) return;
-    if (!canMeasure(video)) return stopMeter(video, true);
+    if (!canPlayAudio(video)) return stopMeter(video, true);
     if (!Number.isFinite(power) || power < 0) return failMeter(meter);
     // 每 100ms 換掉最舊區塊；取樣率或聲道改變時 count 歸零，不能混入舊資料。
     var blocks = meter.blocks;
@@ -359,13 +393,24 @@
     meter.lufs = lufs;
     var gainDb = Math.max(-24, Math.min(0, currentSettings.targetLufs - lufs));
     var target = Math.pow(10, gainDb / 20);
-    var previous = meter.volume ?? cachedVolume;
+    var previous = meter.gain ?? target;
     var delta = target - previous;
     var next = Math.abs(delta) < 0.001 ? target : previous + delta * (delta < 0 ? ATTACK : RELEASE);
-    // 先更新預期值，再寫 setter，避免 volumechange 將自己的調整改回固定百分比。
-    if (meter.volume !== undefined && Math.abs(next - previous) < 0.0001) return;
-    meter.volume = next;
-    if (volDesc.get.call(video) !== next) volDesc.set.call(video, next);
+    // 從目前聽到的音量銜接首筆量測，不能重設到零或直接跳到正規化音量。
+    if (meter.gain === undefined) {
+      clearTimeout(meter.startupTimer);
+      meter.fadeFrom = meter.outputGain;
+      meter.fadeBlocks = 0;
+    }
+    if (meter.fadeBlocks < NORMALIZE_FADE_BLOCKS) {
+      var progress = ++meter.fadeBlocks / NORMALIZE_FADE_BLOCKS;
+      meter.outputGain = progress === 1 ? next : meter.fadeFrom + (next - meter.fadeFrom) * progress;
+    } else {
+      if (Math.abs(next - previous) < 0.0001) return;
+      meter.outputGain = next;
+    }
+    meter.gain = next;
+    applyPlaybackVolume(video);
   }
 
   /**
@@ -388,7 +433,7 @@
   function connectMeter(meter) {
     var video = meter.video;
     if (meter.track) return;
-    if (!canMeasure(video)) return stopMeter(video, true);
+    if (!canPlayAudio(video)) return stopMeter(video, true);
     try {
       var original = video.srcObject;
       var live = !!original?.getAudioTracks;
@@ -409,14 +454,6 @@
       meter.count = 0;
       var failed = failMeter.bind(null, meter);
       meter.track.onended = meter.track.onmute = failed;
-      var lastCount = 0;
-      /** @returns {void} 區分有樣本的靜音和讀取停滯，不為每一筆功率重設計時器。 */
-      function checkProgress() {
-        if (meter.count === lastCount) return failMeter(meter);
-        lastCount = meter.count;
-        meter.timer = setTimeout(checkProgress, 3000);
-      }
-      meter.timer = setTimeout(checkProgress, 3000);
       if (useAudioFrames) {
         readAudioFrames(meter).then(failed, failed);
         return;
@@ -489,11 +526,36 @@
    * @returns {void} 按需建立音訊幀讀取器或共用的 Web Audio 環境。
    */
   function startMeter(video) {
-    if (meters.has(video) || unavailableVideos.has(video) ||
-        (useAudioFrames && !browserWindow.MediaStreamTrackProcessor) ||
-        !canMeasure(video) || (!video.captureStream && !video.srcObject?.getAudioTracks) || video.mediaKeys) return;
+    if (meters.has(video) || !canPlayAudio(video) ||
+        volumeChangeCorrectionStates.get(video)?.correctionBatches >= MAX_CORRECTION_BATCHES_PER_BURST) return;
+    if (directGains.has(video)) return rampDirectGain(video);
+    var held = heldGains.get(video);
+    heldGains.delete(video);
+    if ((useAudioFrames && !browserWindow.MediaStreamTrackProcessor) ||
+        (!video.captureStream && !video.srcObject?.getAudioTracks) || video.mediaKeys) {
+      directGains.set(video, held ?? 1 / STARTUP_RAMP_STEPS);
+      applyPlaybackVolume(video);
+      return rampDirectGain(video);
+    }
+
     var meter = { video };
     meters.set(video, meter);
+    if (held === undefined) {
+      rampStartupGain(meter);
+    } else {
+      // 響度重新取樣，但從中斷前的實際增益開始平滑調整。
+      meter.gain = meter.outputGain = held;
+      meter.fadeBlocks = NORMALIZE_FADE_BLOCKS;
+    }
+    var lastCount = 0;
+    /** @returns {void} 模組未就緒、取樣停滯或一直沒有有效訊號時，改用直通音量。 */
+    function checkProgress() {
+      if (!canPlayAudio(video)) return stopMeter(video, true);
+      if (meter.lufs === undefined || meter.count === lastCount) return failMeter(meter);
+      lastCount = meter.count;
+      meter.timer = setTimeout(checkProgress, MEASUREMENT_TIMEOUT_MS);
+    }
+    meter.timer = setTimeout(checkProgress, MEASUREMENT_TIMEOUT_MS);
     if (useAudioFrames) return connectMeter(meter);
     if (audioEngine) {
       if (audioEngine.ready && audioEngine.running) connectMeter(meter);
@@ -513,7 +575,6 @@
         createPowerMeter.toString(), '\n(', registerLoudnessProcessor.toString(), ')()'
       ], { type: 'text/javascript' });
       engine.url = browserWindow.URL.createObjectURL(processorBlob);
-      engine.timer = setTimeout(() => failAnalysis(engine), 3000);
       context.audioWorklet.addModule(engine.url).then(() => {
         if (audioEngine !== engine) return;
         releaseModule(engine);
@@ -530,7 +591,7 @@
   var MAX_CORRECTION_BATCHES_PER_BURST = 2;
   var volumeChangeCorrectionStates = new WeakMap();
   var xUnmuteAttemptedVideos = new WeakSet();
-  var mediaEvents = ['playing', 'volumechange', 'pause', 'ended', 'emptied', 'loadedmetadata', 'waiting', 'error'];
+  var mediaEvents = ['playing', 'volumechange', 'pause', 'ended', 'emptied', 'loadedmetadata', 'waiting', 'seeking', 'seeked', 'error'];
 
   /** @param {Node} node 事件或掃描目標。 @returns {boolean} 是否為原生影片元素。 */
   function isVideoElement(node) {
@@ -581,14 +642,25 @@
     }
   }
 
+  /** @param {number} gain 自動調整或直通增益。 @returns {number} 套用播放音量後的原生音量。 */
+  function playbackVolume(gain) {
+    return gain * (currentSettings.masterVolume / 100);
+  }
+
+  /** @param {HTMLVideoElement} video 頁面影片。 @returns {number} 播放音量套用前的目前增益。 */
+  function currentGain(video) {
+    return meters.get(video)?.outputGain ?? directGains.get(video) ?? heldGains.get(video) ?? 0;
+  }
+
   /**
    * @param {HTMLVideoElement} video 頁面影片。
-   * @returns {void} 只在等待量測或無法量測時套用備用音量。
+   * @returns {boolean} 原生音量是否改變；不改靜音。
    */
-  function applyFallbackVolume(video) {
-    if (meters.get(video)?.volume === undefined && volDesc.get.call(video) !== cachedVolume) {
-      volDesc.set.call(video, cachedVolume);
-    }
+  function applyPlaybackVolume(video) {
+    var volume = playbackVolume(currentGain(video));
+    if (volDesc.get.call(video) === volume) return false;
+    volDesc.set.call(video, volume);
+    return true;
   }
 
   /**
@@ -597,9 +669,7 @@
    * @returns {boolean} 僅在實際寫入時消耗一次修正額度。
    */
   function applySettingsToVideo(video, unmute) {
-    var volume = meters.get(video)?.volume ?? cachedVolume;
-    var changed = volDesc.get.call(video) !== volume;
-    if (changed) volDesc.set.call(video, volume);
+    var changed = applyPlaybackVolume(video);
 
     var muted = currentSettings.muted;
     if ((muted || unmute || (!isXSite && !video.paused)) && mutDesc.get.call(video) !== muted) {
@@ -651,10 +721,9 @@
    */
   function syncToPage(settings, forceMuted) {
     currentSettings = settings;
-    cachedVolume = ease(settings.volume);
     if (settings.muted) {
-      meters.forEach(meter => stopMeter(meter.video));
-      if (forceMuted) unavailableVideos = new WeakSet();
+      for (var video of meters.keys()) stopMeter(video);
+      for (var video of directRamps.keys()) stopDirectRamp(video);
     }
     document.querySelectorAll('video').forEach(video => syncVideo(video, forceMuted));
   }
@@ -672,11 +741,15 @@
       if (state.correctionBatches < MAX_CORRECTION_BATCHES_PER_BURST && applySettingsToVideo(video)) {
         state.correctionBatches++;
       }
-      if (state.correctionBatches >= MAX_CORRECTION_BATCHES_PER_BURST) return stopMeter(video);
-      if (meters.has(video)) {
-        if (mutDesc.get.call(video)) stopMeter(video, true);
-        return;
+      if (state.correctionBatches >= MAX_CORRECTION_BATCHES_PER_BURST) {
+        stopDirectRamp(video);
+        return stopMeter(video);
       }
+      if (mutDesc.get.call(video)) {
+        stopDirectRamp(video);
+        return stopMeter(video, true);
+      }
+      if (meters.has(video)) return;
     } else if (event.type === 'playing') {
       // X 的同來源重入只能恢復暫停過的量測，不得重設額度或再寫音量、靜音。
       if (isXSite && xUnmuteAttemptedVideos.has(video)) {
@@ -689,9 +762,16 @@
       volumeChangeCorrectionStates.delete(video);
       applySettingsToVideo(video, true);
       if (currentSettings.muted && !muteReminderShown) showMuteOsd();
-    } else {
+    } else if (event.type === 'loadedmetadata' || event.type === 'emptied' || event.type === 'error') {
+      stopDirectRamp(video);
+      stopMeter(video);
       if (event.type === 'loadedmetadata') xUnmuteAttemptedVideos.delete(video);
-      unavailableVideos.delete(video);
+      directGains.delete(video);
+      heldGains.delete(video);
+      applyPlaybackVolume(video);
+      return;
+    } else if (event.type !== 'seeked') {
+      stopDirectRamp(video);
       return stopMeter(video, true);
     }
     startMeter(video);
@@ -700,7 +780,7 @@
   // 影片快捷鍵與音量提示
   var WHEEL_SAVE_MS = 300;
   var WHEEL_STEP_PX = 80;
-  /** @type {WeakMap<HTMLVideoElement, {delta: number, time: number, fallback: boolean}>} */
+  /** @type {WeakMap<HTMLVideoElement, {delta: number, time: number}>} */
   var wheelRemainders = new WeakMap();
   var volumeOsd;
   var muteReminderShown = false;
@@ -709,15 +789,14 @@
    * @param {HTMLVideoElement} video 游標所在的影片。
    * @param {number} delta 垂直位移，或瀏覽器以 Shift 轉換的水平位移。
    * @param {number} mode WheelEvent 的像素、行或頁單位。
-   * @param {boolean} fallback 是否正以 Shift + Alt 調整備用音量。
    * @returns {number} 每次最多一格；觸控板小位移未累積滿一格時回傳 0。
    */
-  function getWheelStep(video, delta, mode, fallback) {
+  function getWheelStep(video, delta, mode) {
     if (mode === 0 && Math.abs(delta) < WHEEL_STEP_PX) {
       var now = Date.now();
       var prev = wheelRemainders.get(video);
-      if (!prev || prev.fallback !== fallback || now - prev.time >= WHEEL_SAVE_MS || delta * prev.delta <= 0) {
-        wheelRemainders.set(video, { delta, time: now, fallback });
+      if (!prev || now - prev.time >= WHEEL_SAVE_MS || delta * prev.delta <= 0) {
+        wheelRemainders.set(video, { delta, time: now });
         return 0;
       }
       prev.time = now;
@@ -805,17 +884,16 @@
     osd.panel.style.transform = 'translateX(-50%)';
     osd.value.style.fontSize = '18px';
     osd.value.textContent = muted ? '目前已靜音' : '腳本已解除靜音';
-    osd.label.textContent = muted ? '按 Shift + M 解除靜音' : '目標響度：' + currentSettings.targetLufs + ' LUFS';
+    osd.label.textContent = muted ? '按 Shift + M 解除靜音' : '播放音量：' + currentSettings.masterVolume + '%';
   }
 
   /**
    * @param {DOMRect} rect 游標所在影片的位置。
    * @param {HTMLVideoElement} video 顯示此影片的實際量測狀態。
-   * @param {boolean} fallback 是否顯示備用音量而非 LUFS 目標。
    * @returns {void} 在影片可見區域中央更新同一個提示，停止一秒後淡出。
    */
-  function showVolumeOsd(rect, video, fallback) {
-    var level = fallback ? currentSettings.volume : currentSettings.targetLufs;
+  function showVolumeOsd(rect, video) {
+    var level = currentSettings.masterVolume;
     var muted = currentSettings.muted || mutDesc.get.call(video);
     var osd = presentOsd(muted || !level);
     var left = Math.max(0, rect.left);
@@ -825,23 +903,23 @@
     osd.panel.style.left = (left + width / 2) + 'px';
     osd.panel.style.top = (top + height / 2) + 'px';
     osd.panel.style.transform = 'translate(-50%,-50%) scale(' + Math.min(1, width / 192, height / 112) + ')';
-    osd.value.style.fontSize = fallback ? '28px' : '22px';
-    osd.value.textContent = level + (fallback ? '%' : ' LUFS');
-    osd.fill.style.width = (fallback ? level : (level - MIN_LUFS) * 100 / (MAX_LUFS - MIN_LUFS)) + '%';
-    var label = fallback ? '備用音量' : '目標響度';
+    osd.value.style.fontSize = '28px';
+    osd.value.textContent = level + '%';
+    osd.fill.style.width = level + '%';
+    var label = '播放音量';
     if (muted) label += ' · 已靜音';
-    else if (!fallback) label += meters.get(video)?.volume !== undefined ? ' · 自動調整中' : ' · 暫用 ' + currentSettings.volume + '%';
+    else if (directGains.has(video)) label += ' · 未套用響度調整';
+    else label += meters.get(video)?.lufs === undefined ? ' · 等待量測' : ' · 自動調整中';
     if (osd.label.textContent !== label) osd.label.textContent = label;
   }
 
   /**
    * @param {WheelEvent} event 頂層文件收到的滾輪事件。
-   * @returns {void} 影片上的 Shift 滾輪調整目標，另按 Alt 調整備用音量，停手後合併保存。
+   * @returns {void} 影片上的 Shift 滾輪調整播放音量，停手後合併保存。
    */
   function handleVolumeWheel(event) {
-    if (!event.isTrusted || !event.shiftKey || event.ctrlKey || event.metaKey ||
+    if (!event.isTrusted || !event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
         !event.cancelable || event.defaultPrevented) return;
-    var fallback = !!event.altKey;
     var mode = event.deltaMode;
     var delta = event.deltaY || event.deltaX;
     if (!delta) return;
@@ -861,19 +939,16 @@
     event.preventDefault();
     event.stopPropagation();
 
-    var step = getWheelStep(video, delta, mode, fallback);
+    var step = getWheelStep(video, delta, mode);
     if (!step) return;
-    if (!pendingKeys.size) currentSettings = getSettings();
-    var key = fallback ? 'volume' : 'targetLufs';
-    var current = currentSettings[key];
-    var next = clampLevel(current + step * (fallback ? 5 : 1), !fallback);
-    currentSettings[key] = next;
-    if (fallback || !pendingKeys.size) cachedVolume = ease(currentSettings.volume);
-    if (fallback) applyFallbackVolume(video);
-    else startMeter(video);
-    showVolumeOsd(rect, video, fallback);
-    if (next !== current) pendingKeys.add(key);
-    if (!pendingKeys.size) return;
+    if (volumeSaveTimer === undefined) currentSettings = getSettings();
+    var current = currentSettings.masterVolume;
+    var next = clampLevel(current + step * 5, false);
+    currentSettings.masterVolume = next;
+    applyPlaybackVolume(video);
+    startMeter(video);
+    showVolumeOsd(rect, video);
+    if (next === current && volumeSaveTimer === undefined) return;
     clearTimeout(volumeSaveTimer);
     volumeSaveTimer = setTimeout(flushWheelVolume, WHEEL_SAVE_MS);
   }
@@ -890,9 +965,10 @@
    * @param {KeyboardEvent} event 頂層頁面的按鍵事件。
    * @returns {void} 僅在非編輯區攔截可信的 Shift + M。
    */
-  function handleMuteShortcut(event) {
-    if (!event.isTrusted || event.code !== 'KeyM' || !event.shiftKey || event.altKey || event.ctrlKey ||
-        event.metaKey || event.repeat || event.isComposing || event.defaultPrevented || !event.cancelable) return;
+  function handlePlaybackShortcut(event) {
+    if (!event.isTrusted || event.code !== 'KeyM' || !event.shiftKey || event.altKey ||
+        event.ctrlKey || event.metaKey || event.repeat || event.isComposing ||
+        event.defaultPrevented || !event.cancelable) return;
     var target = event.composedPath?.()[0] || event.target;
     if (target?.isContentEditable || target?.closest?.('input,textarea,select,[role="textbox"],[role="searchbox"],[role="combobox"]')) return;
     event.preventDefault();
@@ -942,14 +1018,17 @@
         debugPanel.showPopover();
       }
     }
-    var text = '音量偵錯\n備用設定：' + currentSettings.volume + '% · 目標：' +
+    var text = '音量偵錯\n播放設定：' + currentSettings.masterVolume + '% · 目標：' +
       currentSettings.targetLufs + ' LUFS';
     var video = findDebugVideo();
     if (video) {
       var meter = meters.get(video);
-      var gain = meter?.volume ?? cachedVolume;
-      var state = video.seeking ? '跳轉中' : video.ended ? '播放結束' : video.paused ? '暫停' :
-        meter ? (meter.volume === undefined ? '等待量測' : '自動調整中') : '使用備用音量';
+      var gain = currentGain(video);
+      var state = video.seeking ? '跳轉中 · 保留增益' : video.ended ? '播放結束' : video.paused ? '暫停' :
+        directRamps.has(video) ? '直通淡入中' : directGains.has(video) ? '直通（無法量測）' :
+        meter?.lufs === undefined ? (meter?.gain !== undefined ? '重新量測中 · 保留增益' :
+          meter?.outputGain < 1 ? '起播淡入中 · 等待量測' : '等待量測') :
+        meter.fadeBlocks < NORMALIZE_FADE_BLOCKS ? '自動調整淡入中' : '自動調整中';
       text += '\n狀態：' + state + '\n實際音量：' + (volDesc.get.call(video) * 100).toFixed(1) +
         '% · ' + (mutDesc.get.call(video) ? '已靜音' : '未靜音') +
         '\n增益：' + (gain * 100).toFixed(1) +
@@ -987,14 +1066,14 @@
   // Tampermonkey 選單
   var menuRows = [
     {
-      key: 'targetLufs',
-      label: value => '\uD83D\uDD0A 目標響度：' + value + ' LUFS（Shift + 滾輪調整）',
-      action: () => promptLevel('targetLufs')
+      key: 'masterVolume',
+      label: value => '\uD83D\uDD0A 播放音量：' + value + '%（Shift + 滾輪調整）',
+      action: () => promptLevel('masterVolume')
     },
     {
-      key: 'volume',
-      label: value => '備用音量：' + value + '%（Shift + Alt + 滾輪調整）',
-      action: () => promptLevel('volume')
+      key: 'targetLufs',
+      label: value => '目標響度：' + value + ' LUFS',
+      action: () => promptLevel('targetLufs')
     },
     {
       key: 'muted',
@@ -1004,13 +1083,13 @@
   ];
 
   /**
-   * @param {'volume'|'targetLufs'} key 要編輯的音量設定。
+   * @param {'masterVolume'|'targetLufs'} key 要編輯的音量設定。
    * @returns {void} 以待存數值為初值，調整任一數值都不改靜音。
    */
   function promptLevel(key) {
     var current = getSettings();
     var isTarget = key === 'targetLufs';
-    var message = isTarget ? '請輸入目標響度（-30～-10 LUFS）：' : '請輸入備用音量（0～100%）：';
+    var message = isTarget ? '請輸入目標響度（-30～-10 LUFS）：' : '請輸入播放音量（0～100%）：';
     var input = prompt(message, current[key]);
     if (input === null || !input.trim() || !Number.isFinite(Number(input))) return;
     current[key] = clampLevel(Math.round(Number(input)), isTarget);
@@ -1122,8 +1201,9 @@
       }
       record.addedNodes.forEach(queueAddedVideoNode);
     }
-    if (removed && meters.size) {
+    if (removed) {
       for (var video of meters.keys()) if (!video.isConnected) stopMeter(video);
+      for (var video of directRamps.keys()) if (!video.isConnected) stopDirectRamp(video);
     }
     scheduleVideoScan();
     // 整個限動播放器一起插入時，子影片沒有獨立的 src 通知，等到 rAF 可能已送出請求。
@@ -1145,6 +1225,7 @@
     removeVolumeOsd();
     stopDebugOverlay();
     for (var video of meters.keys()) stopMeter(video, event.persisted);
+    for (var video of directRamps.keys()) stopDirectRamp(video);
     if (event.persisted) return;
     videoObserver.disconnect();
     if (videoScanFrameId !== undefined) browserWindow.cancelAnimationFrame(videoScanFrameId);
@@ -1152,7 +1233,7 @@
     activeNodes.length = 0;
     for (var type of mediaEvents) document.removeEventListener(type, handleMediaStateChange, true);
     document.removeEventListener('wheel', handleVolumeWheel, true);
-    document.removeEventListener('keydown', handleMuteShortcut, true);
+    document.removeEventListener('keydown', handlePlaybackShortcut, true);
     document.removeEventListener('fullscreenchange', removeVolumeOsd);
     browserWindow.removeEventListener('pagehide', cleanupVideoScanning);
     browserWindow.removeEventListener('pageshow', restoreAnalysis);
@@ -1171,7 +1252,7 @@
 
   for (var type of mediaEvents) document.addEventListener(type, handleMediaStateChange, true);
   document.addEventListener('wheel', handleVolumeWheel, { capture: true, passive: false });
-  document.addEventListener('keydown', handleMuteShortcut, true);
+  document.addEventListener('keydown', handlePlaybackShortcut, true);
   document.addEventListener('fullscreenchange', removeVolumeOsd);
   browserWindow.addEventListener('pagehide', cleanupVideoScanning);
   browserWindow.addEventListener('pageshow', restoreAnalysis);

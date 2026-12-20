@@ -166,7 +166,6 @@ const settleAudio = () => new Promise(resolve => setImmediate(resolve));
  */
 function createEnvironment(initialSettings = {}, environmentOptions = {}) {
   let savedSettings = {
-    volume: 30,
     muted: false,
     ...initialSettings,
   };
@@ -775,7 +774,7 @@ const THREADS_MP4 = 'https://instagram.ftpe8-3.fna.fbcdn.net/o1/v/clip.mp4?sig=a
 
 test('Threads 自動響度在第一個 src 通知就啟用匿名 CORS，不改簽章網址或等待下一幀', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 100 }, { hostname: 'www.threads.com', loading: true, audio });
+  const env = createEnvironment({}, { hostname: 'www.threads.com', loading: true, audio });
   const video = new env.FakeVideoElement();
   const captures = audio.prepare(video);
   env.addCurrentVideo(video);
@@ -792,20 +791,23 @@ test('Threads 自動響度在第一個 src 通知就啟用匿名 CORS，不改�
   env.dispatchDocument('playing', { target: video });
   await settleAudio();
   playTone(captures[0], 1, -6);
-  assert.ok(Math.abs(video.volume - 0.251) < 0.004);
-  env.wheel(video);
-  assert.match(env.body.textContent, /-17 LUFS.*自動調整中/);
+  assert.ok(Math.abs(video.volume - 0.398) < 0.004);
+  const normalized = video.volume;
+  env.wheel(video, { deltaY: 100 });
+  assert.match(env.body.textContent, /95%.*自動調整中/);
+  assert.equal(video.volume, normalized * 0.95);
   env.advanceTime(300);
   assert.equal(video.crossOrigin, 'anonymous');
   assert.equal(captures.length, 1);
-  assert.equal(env.getSavedSettings().targetLufs, -17);
+  assert.equal(env.getSavedSettings().masterVolume, 95);
+  assert.equal(env.getSavedSettings().targetLufs, -14);
 });
 
 const FB_STORY_MP4 = 'https://video.ftpe8-1.fna.fbcdn.net/o1/v/clip.mp4?sig=a%2Fb%3D&part=2#t=5';
 
-test('Facebook 從動態牆進入限動後，直連 MP4 可調 LUFS，改備用音量不影響已量測的影片', async () => {
+test('Facebook 從動態牆進入限動後，播放音量套用於已量測的直連 MP4', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 100 }, { audio });
+  const env = createEnvironment({}, { audio });
   const video = new env.FakeVideoElement();
   env.addCurrentVideo(video);
   video.readyState = 0;
@@ -821,14 +823,11 @@ test('Facebook 從動態牆進入限動後，直連 MP4 可調 LUFS，改備用�
   await settleAudio();
   playTone(streams[0], 1, -6);
   env.wheel(video, { deltaY: 100 });
-  assert.match(env.body.textContent, /-19 LUFS.*自動調整中/);
+  assert.match(env.body.textContent, /95%.*自動調整中/);
   playTone(streams[0], 1, -6);
-  assert.ok(Math.abs(video.volume - 0.224) < 0.004);
-  const measured = video.volume;
-  env.wheel(video, { altKey: true, deltaY: 100 });
+  assert.ok(Math.abs(video.volume - 0.398 * 0.95) < 0.004);
   env.advanceTime(300);
-  assert.equal(video.volume, measured);
-  assert.equal(env.getSavedSettings().volume, 95);
+  assert.equal(env.getSavedSettings().masterVolume, 95);
 
   env.location.pathname = '/reel/123/';
   env.changeSrc(video, FB_STORY_MP4);
@@ -944,7 +943,7 @@ test('舊固定設定也自動準備 Threads 新來源；已載入影片不重�
   assert.equal(loaded.src, THREADS_MP4);
   assert.equal(loaded.currentTime, 12);
   assert.equal(loaded.paused, false);
-  assert.equal(loaded.volume, 0.45 ** 2);
+  assert.ok(loaded.volume > 0 && loaded.volume < 1);
 
   env.changeSrc(next, THREADS_MP4);
   assert.equal(next.crossOrigin, 'anonymous');
@@ -981,7 +980,7 @@ test('Threads 重用影片節點、從 bfcache 返回及終局離頁時，CORS �
 });
 
 test('observer callback 不掃描新增子樹，影片改由逐幀 traversal 套用設定', () => {
-  const env = createEnvironment({ volume: 50, muted: true });
+  const env = createEnvironment({ muted: true });
   const directVideo = new env.FakeVideoElement();
   const nestedVideo = new env.FakeVideoElement();
   const subtree = new env.FakeElement([new env.FakeElement([nestedVideo])]);
@@ -996,14 +995,14 @@ test('observer callback 不掃描新增子樹，影片改由逐幀 traversal 套
   assert.equal(directVideo.volume, 1, '正式處理應延到 animation frame');
 
   assert.equal(env.runAnimationFrame(), true);
-  assert.equal(directVideo.volume, 0.25);
+  assert.equal(directVideo.volume, 0);
   assert.equal(directVideo.muted, true);
-  assert.equal(nestedVideo.volume, 0.25);
+  assert.equal(nestedVideo.volume, 0);
   assert.equal(nestedVideo.muted, true);
 });
 
-test('空容器不佔用掃描幀，之後插入影片仍會套用備用音量', () => {
-  const env = createEnvironment({ volume: 40 });
+test('空容器不佔用掃描幀，之後插入影片仍會從無聲開始', () => {
+  const env = createEnvironment();
   const root = new env.FakeElement();
   env.observers[0].emit([{ addedNodes: [root] }]);
   assert.equal(env.animationFrames.size, 0);
@@ -1011,11 +1010,11 @@ test('空容器不佔用掃描幀，之後插入影片仍會套用備用音量',
   const video = root.appendChild(new env.FakeVideoElement());
   env.observers[0].emit([{ target: root, addedNodes: [video] }]);
   env.drainAnimationFrames();
-  assert.equal(video.volume, 0.4 ** 2);
+  assert.equal(video.volume, 0);
 });
 
 test('新增根與子樹工作重疊時仍能完成兄弟鏈，且不重複套用同一支影片', () => {
-  const env = createEnvironment({ volume: 40 });
+  const env = createEnvironment();
   const first = new env.FakeVideoElement();
   const last = new env.FakeVideoElement();
   const root = new env.FakeElement([first, new env.FakeElement([last])]);
@@ -1025,28 +1024,28 @@ test('新增根與子樹工作重疊時仍能完成兄弟鏈，且不重複套�
   });
   env.observers[0].emit([{ addedNodes: [root] }, { target: root, addedNodes: [first] }]);
   env.drainAnimationFrames();
-  assert.equal(first.volume, 0.4 ** 2);
-  assert.equal(last.volume, 0.4 ** 2);
+  assert.equal(first.volume, 0);
+  assert.equal(last.volume, 0);
   assert.equal(visits, 1);
 });
 
 test('大型新增子樹每幀最多探索 100 個節點並將剩餘工作排到下一幀', () => {
-  const env = createEnvironment({ volume: 50, muted: true });
+  const env = createEnvironment({ muted: true });
   const videos = Array.from({ length: 101 }, () => new env.FakeVideoElement());
   const subtree = new env.FakeElement(videos);
 
   env.observers[0].emit([{ addedNodes: [subtree] }]);
   assert.equal(env.runAnimationFrame(), true);
-  assert.equal(videos.filter((video) => video.volume === 0.25).length, 99);
+  assert.equal(videos.filter((video) => video.volume === 0).length, 99);
   assert.equal(env.animationFrames.size, 1, '剩餘節點應排入下一個 animation frame');
 
   assert.equal(env.runAnimationFrame(), true);
-  assert.equal(videos.every((video) => video.volume === 0.25 && video.muted === true), true);
+  assert.equal(videos.every((video) => video.volume === 0 && video.muted === true), true);
   assert.equal(env.animationFrames.size, 0);
 });
 
 test('持續大量 mutation 不會讓較早入列的影片工作無限延後', () => {
-  const env = createEnvironment({ volume: 50, muted: true });
+  const env = createEnvironment({ muted: true });
   const olderVideos = Array.from({ length: 101 }, () => new env.FakeVideoElement());
   env.observers[0].emit([{ addedNodes: [new env.FakeElement(olderVideos)] }]);
   env.runAnimationFrame();
@@ -1056,11 +1055,11 @@ test('持續大量 mutation 不會讓較早入列的影片工作無限延後', (
   env.observers[0].emit([{ addedNodes: newerVideos }]);
   env.runAnimationFrame();
 
-  assert.equal(olderVideos.at(-1).volume, 0.25, 'FIFO 應先完成較早入列的 subtree');
+  assert.equal(olderVideos.at(-1).volume, 0, 'FIFO 應先完成較早入列的 subtree');
 });
 
 test('跨幀等待的中間 sibling 被移除後會從 nextSibling 接續且不重掃父層', () => {
-  const env = createEnvironment({ volume: 50, muted: true });
+  const env = createEnvironment({ muted: true });
   const videos = Array.from({ length: 150 }, () => new env.FakeVideoElement());
   const subtree = new env.FakeElement(videos);
   let rootFirstChildReads = 0;
@@ -1087,7 +1086,7 @@ test('跨幀等待的中間 sibling 被移除後會從 nextSibling 接續且不�
   }]);
   env.drainAnimationFrames();
 
-  assert.equal(videos.at(-1).volume, 0.25, '移除中間節點不可截斷後方兄弟鏈');
+  assert.equal(videos.at(-1).volume, 0, '移除中間節點不可截斷後方兄弟鏈');
   assert.equal(
     rootFirstChildReads,
     initialRootFirstChildReads,
@@ -1096,7 +1095,7 @@ test('跨幀等待的中間 sibling 被移除後會從 nextSibling 接續且不�
 });
 
 test('沒有待處理 traversal 時的無關 DOM 移除不會建立影片掃描 rAF', () => {
-  const env = createEnvironment({ volume: 50, muted: true });
+  const env = createEnvironment({ muted: true });
   const parent = new env.FakeElement([new env.FakeElement()]);
   const removed = parent.children[0];
   parent.children = [];
@@ -1113,7 +1112,7 @@ test('沒有待處理 traversal 時的無關 DOM 移除不會建立影片掃描 
 });
 
 test('beforeunload 後 observer 仍會同步動態影片', () => {
-  const env = createEnvironment({ volume: 50, muted: true });
+  const env = createEnvironment({ muted: true });
   const video = new env.FakeVideoElement();
 
   env.dispatchWindow('beforeunload');
@@ -1121,12 +1120,12 @@ test('beforeunload 後 observer 仍會同步動態影片', () => {
   env.runAnimationFrame();
 
   assert.equal(env.observers[0].disconnected, false);
-  assert.equal(video.volume, 0.25);
+  assert.equal(video.volume, 0);
   assert.equal(video.muted, true);
 });
 
 test('pagehide persisted 為 true 時保留 observer 供 bfcache 恢復後使用', () => {
-  const env = createEnvironment({ volume: 50, muted: true });
+  const env = createEnvironment({ muted: true });
   const video = new env.FakeVideoElement();
 
   env.dispatchWindow('pagehide', { persisted: true });
@@ -1135,12 +1134,12 @@ test('pagehide persisted 為 true 時保留 observer 供 bfcache 恢復後使用
   assert.equal(env.observers[0].disconnected, false);
   assert.equal(env.animationFrames.size, 1);
   env.runAnimationFrame();
-  assert.equal(video.volume, 0.25);
+  assert.equal(video.volume, 0);
   assert.equal(video.muted, true);
 });
 
 test('pagehide persisted 為 false 時中止 observer、取消 rAF 並清空待掃描節點', () => {
-  const env = createEnvironment({ volume: 50, muted: true });
+  const env = createEnvironment({ muted: true });
   const video = new env.FakeVideoElement();
 
   env.observers[0].emit([{ addedNodes: [video] }]);
@@ -1155,7 +1154,7 @@ test('pagehide persisted 為 false 時中止 observer、取消 rAF 並清空待�
 });
 
 test('不覆寫頁面的原生 video volume 與 muted prototype descriptor', () => {
-  const env = createEnvironment({ volume: 50, muted: false });
+  const env = createEnvironment({ masterVolume: 50 });
 
   assert.equal(Object.hasOwn(env.FakeVideoElement.prototype, 'volume'), false);
   assert.equal(Object.hasOwn(env.FakeVideoElement.prototype, 'muted'), false);
@@ -1163,29 +1162,29 @@ test('不覆寫頁面的原生 video volume 與 muted prototype descriptor', () 
 
 test('Firefox 拒絕 unsafeWindow.document 事件存取時仍會註冊 Tampermonkey 選單', () => {
   const env = createEnvironment(
-    { volume: 50, muted: false },
+    { masterVolume: 50, muted: false },
     { denyUnsafeDocumentEvents: true }
   );
 
-  env.menu(/目標響度：-18 LUFS/);
-  env.menu(/備用音量：50%/);
+  env.menu(/目標響度：-14 LUFS/);
+  env.menu(/播放音量：50%/);
   env.menu(/未靜音/);
 });
 
 test('Firefox 拒絕 unsafeWindow observer 讀取 options 時仍會註冊選單', () => {
   const env = createEnvironment(
-    { volume: 50, muted: false },
+    { masterVolume: 50, muted: false },
     { denyUnsafeObserverOptions: true }
   );
 
-  env.menu(/備用音量：50%/);
+  env.menu(/播放音量：50%/);
   assert.equal(env.observers.length, 1);
   assert.equal(env.observers[0].observeCalls.length, 1);
 });
 
 test('X 每個媒體來源只在第一次 playing 解除靜音，重入播放不得再次改寫', () => {
   const env = createEnvironment(
-    { volume: 50, muted: false },
+    { masterVolume: 50, muted: false },
     {
       hostname: 'x.com',
       simulateMediaEvents: true,
@@ -1219,7 +1218,7 @@ test('X 每個媒體來源只在第一次 playing 解除靜音，重入播放不
 
 test('X 平台回寫後重入 playing 不得重設額度並形成 volumechange 活鎖', () => {
   const env = createEnvironment(
-    { volume: 50, muted: false },
+    { masterVolume: 50, muted: false },
     {
       hostname: 'x.com',
       simulateMediaEvents: true,
@@ -1241,7 +1240,7 @@ test('X 平台回寫後重入 playing 不得重設額度並形成 volumechange �
 });
 
 test('平台可在播放前暫時靜音，playing 後才恢復使用者的未靜音設定', () => {
-  const env = createEnvironment({ volume: 50, muted: false });
+  const env = createEnvironment({ masterVolume: 50 });
   const video = new env.FakeVideoElement();
 
   video.muted = true;
@@ -1249,7 +1248,7 @@ test('平台可在播放前暫時靜音，playing 後才恢復使用者的未靜
 
   env.observers[0].emit([{ addedNodes: [video] }]);
   env.runAnimationFrame();
-  assert.equal(video.volume, 0.25);
+  assert.equal(video.volume, 0);
   assert.equal(video.muted, true, '影片尚未播放時須保留 autoplay 所需的暫時靜音');
 
   video.paused = false;
@@ -1261,7 +1260,7 @@ test('平台可在播放前暫時靜音，playing 後才恢復使用者的未靜
 });
 
 test('播放中被平台程式改寫音量與靜音時，volumechange 會恢復預設值', () => {
-  const env = createEnvironment({ volume: 50, muted: false });
+  const env = createEnvironment({ masterVolume: 50 });
   const video = new env.FakeVideoElement();
   video.paused = false;
 
@@ -1269,14 +1268,14 @@ test('播放中被平台程式改寫音量與靜音時，volumechange 會恢復�
   video.muted = true;
   env.dispatchDocument('volumechange', { target: video });
 
-  assert.equal(video.volume, 0.25);
+  assert.ok(video.volume > 0 && video.volume < 0.5);
   assert.equal(video.muted, false);
   assert.equal(env.settingsWrites.length, 0);
 });
 
 test('平台與預設值持續衝突時，volumechange 回授必須在有限事件內停止並放行平台調整', () => {
   const env = createEnvironment(
-    { volume: 50, muted: false },
+    { masterVolume: 50, muted: false },
     {
       simulateMediaEvents: true,
       platformVolume: 1,
@@ -1297,7 +1296,7 @@ test('平台與預設值持續衝突時，volumechange 回授必須在有限事�
 
 test('單一影片用盡回授額度時，不得阻止其他影片恢復預設值', () => {
   const env = createEnvironment(
-    { volume: 50, muted: false },
+    { masterVolume: 50, muted: false },
     {
       simulateMediaEvents: true,
       platformVolume: 1,
@@ -1317,13 +1316,13 @@ test('單一影片用盡回授額度時，不得阻止其他影片恢復預設�
   independentVideo.muted = true;
   env.flushMediaEvents();
 
-  assert.equal(independentVideo.volume, 0.25);
+  assert.ok(independentVideo.volume > 0 && independentVideo.volume < 0.5);
   assert.equal(independentVideo.muted, false);
 });
 
 test('衝突事件安靜一秒後，同一影片可重新取得有限修正額度', () => {
   const env = createEnvironment(
-    { volume: 50, muted: false },
+    { masterVolume: 50, muted: false },
     {
       simulateMediaEvents: true,
       platformVolume: 1,
@@ -1344,13 +1343,13 @@ test('衝突事件安靜一秒後，同一影片可重新取得有限修正額�
   env.advanceTime(1001);
   video.volume = 0.5;
   env.flushMediaEvents();
-  assert.equal(video.volume, 0.25);
+  assert.ok(video.volume > 0 && video.volume < 0.5);
   assert.equal(video.muted, false);
 });
 
 test('切換到下一次播放時，playing 會重新套用預設音量並重設回授額度', () => {
   const env = createEnvironment(
-    { volume: 50, muted: false },
+    { masterVolume: 50, muted: false },
     {
       simulateMediaEvents: true,
       platformVolume: 1,
@@ -1366,7 +1365,7 @@ test('切換到下一次播放時，playing 會重新套用預設音量並重設
   env.setPlatformMediaState({ volume: undefined, muted: undefined });
   env.dispatchDocument('playing', { target: video });
 
-  assert.equal(video.volume, 0.25);
+  assert.ok(video.volume > 0 && video.volume < 0.5);
   assert.equal(video.muted, false);
 });
 
@@ -1380,7 +1379,7 @@ test('Tampermonkey 靜音選單會保存並同步 muted 設定', () => {
   assert.equal(video.muted, false);
   muteMenu.callback();
 
-  assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, volume: 30, muted: true }]);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -14, masterVolume: 100, muted: true }]);
   assert.equal(env.getSavedSettings().muted, true);
   assert.equal(video.muted, true);
 });
@@ -1448,12 +1447,11 @@ test('Shift + M 與選單共用持久靜音設定，保存待存數值並同步�
   current.paused = false;
   env.addCurrentVideo(current);
   const muteId = env.menu(/未靜音.*Shift \+ M/).id;
-  env.wheel(current);
-  env.wheel(current, { altKey: true });
+  env.wheel(current, { deltaY: 100 });
   const event = env.muteShortcut();
   assert.equal(event.defaultPrevented, true);
   assert.equal(event.stopped, true);
-  assert.deepEqual(env.settingsWrites, [{ targetLufs: -15, volume: 35, muted: true }]);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -16, masterVolume: 95, muted: true }]);
   assert.equal(current.muted, true);
   assert.equal(env.menu(/已靜音.*Shift \+ M/).id, muteId);
   assert.match(env.body.textContent, /目前已靜音.*Shift \+ M/);
@@ -1469,8 +1467,8 @@ test('Shift + M 與選單共用持久靜音設定，保存待存數值並同步�
   env.muteShortcut();
   assert.equal(current.muted, false);
   assert.equal(next.muted, false);
-  assert.match(env.body.textContent, /已解除靜音.*-15 LUFS/);
-  assert.deepEqual(env.getSavedSettings(), { targetLufs: -15, volume: 35, muted: false });
+  assert.match(env.body.textContent, /已解除靜音.*95%/);
+  assert.deepEqual(env.getSavedSettings(), { targetLufs: -16, masterVolume: 95, muted: false });
   env.menu(/未靜音/).callback();
   assert.equal(env.getSavedSettings().muted, true);
   assert.equal(env.menuRegistrations.length, 4);
@@ -1533,59 +1531,48 @@ test('選單切換靜音即時提示，快速切換與滾輪共用單一提示�
   env.advanceTime(2500);
   env.menu(/已靜音/).callback();
   assert.equal(env.body.children.length, 1);
-  assert.match(env.body.textContent, /已解除靜音.*-16 LUFS/);
+  assert.match(env.body.textContent, /已解除靜音.*100%/);
   env.advanceTime(200);
   assert.equal(env.body.firstElementChild.style.opacity, '1');
 
   const video = new env.FakeVideoElement();
-  env.wheel(video, { altKey: true });
+  env.wheel(video, { deltaY: 100 });
   assert.equal(env.body.children.length, 1);
-  assert.match(env.body.textContent, /35%.*備用音量/);
+  assert.match(env.body.textContent, /95%.*播放音量/);
   assert.doesNotMatch(env.body.textContent, /已解除靜音/);
   env.menu(/未靜音/).callback();
   assert.equal(env.body.children.length, 1);
   assert.match(env.body.textContent, /目前已靜音/);
-  assert.equal(env.getSavedSettings().volume, 35);
+  assert.equal(env.getSavedSettings().masterVolume, 95);
   env.dispatchDocument('fullscreenchange', {});
   assert.equal(env.timers.size, 0);
   assert.equal(env.body.children.length, 0);
 });
 
-test('Shift + Alt + 滾輪立即調整未量測影片與提示，最後一格後才合併保存、同步其他影片和選單', () => {
-  const env = createEnvironment();
-  const video = new env.FakeVideoElement();
-  const other = new env.FakeVideoElement();
-  env.addCurrentVideo(video);
-  env.addCurrentVideo(other);
-  video.volume = 0.8; // 網站滑桿臨時值不是預設音量的起點。
-  const originalMenu = env.menu(/備用音量：30%.*Shift.*Alt.*滾輪/);
-
-  assert.equal(env.wheel(video, { altKey: true }).defaultPrevented, true);
-  assert.equal(video.volume, 0.35 ** 2);
-  assert.match(env.body.textContent, /35%.*備用音量/);
+test('Shift 滾輪立即調整目前影片，稍後才同步其他影片、儲存和更新選單', () => {
+  const env = createEnvironment({ masterVolume: 30 });
+  const [video, other] = Array.from({ length: 2 }, () => new env.FakeVideoElement());
+  for (const item of [video, other]) {
+    env.addCurrentVideo(item);
+    item.paused = false;
+    env.dispatchDocument('playing', { target: item });
+  }
+  env.advanceTime(300);
+  const originalMenu = env.menu(/播放音量：30%/);
+  assert.equal(env.wheel(video).defaultPrevented, true);
+  assert.equal(video.volume, 0.35);
   env.advanceTime(250);
-  env.wheel(video, { altKey: true });
-  assert.equal(video.volume, 0.4 ** 2);
-  assert.equal(env.body.children.length, 1);
-  assert.match(env.body.textContent, /40%/);
+  env.wheel(video);
+  assert.equal(video.volume, 0.4);
+  assert.match(env.body.textContent, /40%.*播放音量/);
   env.advanceTime(299);
+  assert.equal(other.volume, 0.3);
   assert.equal(env.settingsWrites.length, 0);
-  assert.equal(env.menu(/音量：/), originalMenu);
-  assert.equal(other.volume, 1);
-
   env.advanceTime(1);
-  assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, volume: 40, muted: false }]);
-  assert.equal(other.volume, 0.4 ** 2);
-  assert.equal(env.menu(/音量：40%/).id, originalMenu.id);
-  const next = new env.FakeVideoElement();
-  env.dispatchDocument('playing', { target: next });
-  assert.equal(next.volume, 0.4 ** 2);
-
-  env.advanceTime(699);
-  assert.equal(env.body.children[0].style.opacity, '1');
-  env.advanceTime(1);
-  assert.equal(env.body.children[0].style.opacity, '0');
-  env.advanceTime(250);
+  assert.equal(other.volume, 0.4);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -14, masterVolume: 40, muted: false }]);
+  assert.equal(env.menu(/播放音量：40%/).id, originalMenu.id);
+  env.advanceTime(1000);
   assert.equal(env.body.children.length, 0);
 });
 
@@ -1593,7 +1580,7 @@ test('一般捲動、其他修飾鍵、不可信事件與影片外操作不攔�
   const env = createEnvironment();
   const video = new env.FakeVideoElement();
   for (const options of [
-    { shiftKey: false }, { ctrlKey: true }, { altKey: true, shiftKey: false }, { metaKey: true },
+    { shiftKey: false }, { ctrlKey: true }, { altKey: true }, { metaKey: true },
     { isTrusted: false }, { deltaY: 0 }, { cancelable: false }, { clientX: 600 },
   ]) {
     assert.equal(env.wheel(video, options).defaultPrevented, false);
@@ -1606,30 +1593,33 @@ test('一般捲動、其他修飾鍵、不可信事件與影片外操作不攔�
   assert.equal(env.settingsWrites.length, 0);
 });
 
-test('播放器覆蓋層下可用橫向 Shift + Alt 滾輪，行與頁單位各一格且備用音量不超出 0～100%', () => {
+test('播放器覆蓋層下可用橫向 Shift 滾輪，行與頁單位各一格且音量不超出 0～100%', () => {
   for (const [start, direction, limit, back] of [[98, -1, 100, 95], [2, 1, 0, 5]]) {
-    const env = createEnvironment({ volume: start });
+    const env = createEnvironment({ masterVolume: start });
     const video = new env.FakeVideoElement();
+    video.paused = false;
+    env.dispatchDocument('playing', { target: video });
+    env.advanceTime(300);
     const layer = new env.FakeElement();
-    const event = env.wheel(layer, { altKey: true, deltaY: 0, deltaX: direction * 120 }, [layer, video]);
+    const event = env.wheel(layer, { deltaY: 0, deltaX: direction * 120 }, [layer, video]);
     assert.equal(event.defaultPrevented, true);
     assert.equal(video.volume, limit / 100);
-    env.wheel(video, { altKey: true, deltaMode: 1, deltaY: direction * 3 });
+    env.wheel(video, { deltaMode: 1, deltaY: direction * 3 });
     assert.equal(video.volume, limit / 100);
     env.advanceTime(300);
-    assert.equal(env.getSavedSettings().volume, limit);
-    env.wheel(video, { altKey: true, deltaMode: 2, deltaY: -direction });
+    assert.equal(env.getSavedSettings().masterVolume, limit);
+    env.wheel(video, { deltaMode: 2, deltaY: -direction });
     env.advanceTime(300);
-    assert.equal(env.getSavedSettings().volume, back);
+    assert.equal(env.getSavedSettings().masterVolume, back);
   }
 });
 
 test('觸控板小位移按影片累積，停頓或換方向不沿用殘值', () => {
-  const env = createEnvironment();
+  const env = createEnvironment({ masterVolume: 30 });
   const video = new env.FakeVideoElement();
   const other = new env.FakeVideoElement();
   const move = (target, deltaY, count) => {
-    for (let i = 0; i < count; i++) env.wheel(target, { altKey: true, deltaY });
+    for (let i = 0; i < count; i++) env.wheel(target, { deltaY });
   };
   move(video, -5, 10);
   move(other, -5, 10);
@@ -1640,34 +1630,31 @@ test('觸控板小位移按影片累積，停頓或換方向不沿用殘值', ()
   assert.equal(env.body.children.length, 0);
   assert.equal(env.settingsWrites.length, 0);
   move(video, -5, 10);
-  assert.equal(video.volume, 0.35 ** 2);
+  assert.match(env.body.textContent, /35%.*播放音量/);
   env.advanceTime(300);
-  assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, volume: 35, muted: false }]);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -14, masterVolume: 35, muted: false }]);
 });
 
 test('合併保存期間操作選單，以最新音量切換靜音或精確輸入，不被舊計時器覆蓋', () => {
-  const env = createEnvironment({}, { promptResult: '47' });
+  const env = createEnvironment({ masterVolume: 30 }, { promptResult: '47' });
   const video = new env.FakeVideoElement();
   env.addCurrentVideo(video);
-  env.wheel(video, { altKey: true });
+  env.wheel(video);
   env.menu(/未靜音/).callback();
   assert.equal(video.muted, true);
-  assert.deepEqual(env.getSavedSettings(), { targetLufs: -18, volume: 35, muted: true });
-  env.wheel(video, { altKey: true });
-  assert.equal(video.muted, true);
+  env.wheel(video);
   assert.match(env.body.textContent, /已靜音/);
-  env.menu(/備用音量：35%/).callback();
+  env.menu(/播放音量：35%/).callback();
   env.flushTimers();
   assert.deepEqual(env.promptDefaults, [40]);
   assert.deepEqual(env.settingsWrites, [
-    { targetLufs: -18, volume: 35, muted: true },
-    { targetLufs: -18, volume: 47, muted: true },
+    { targetLufs: -14, masterVolume: 35, muted: true },
+    { targetLufs: -14, masterVolume: 47, muted: true },
   ]);
-  assert.equal(video.volume, 0.47 ** 2);
   assert.equal(video.muted, true);
 });
 
-test('滾輪不解除持久靜音，也不重開 X 同一來源的解除靜音額度', () => {
+test('滾輪不解除 X 同一來源的暫時或持久靜音', () => {
   for (const muted of [true, false]) {
     const env = createEnvironment({ muted }, { hostname: 'x.com', simulateMediaEvents: true });
     const video = new env.FakeVideoElement();
@@ -1675,13 +1662,12 @@ test('滾輪不解除持久靜音，也不重開 X 同一來源的解除靜音�
     video.paused = false;
     env.dispatchDocument('playing', { target: video });
     video.muted = true;
-    env.wheel(video, { altKey: true, deltaY: 100 });
+    env.wheel(video, { deltaY: 100 });
     env.advanceTime(300);
     env.dispatchDocument('playing', { target: video });
     env.flushMediaEvents();
     assert.equal(video.muted, true);
-    assert.equal(video.volume, 0.25 ** 2);
-    assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, volume: 25, muted }]);
+    assert.deepEqual(env.settingsWrites, [{ targetLufs: -14, masterVolume: 95, muted }]);
   }
 });
 
@@ -1689,211 +1675,257 @@ test('離頁前立即保存最後一格並清除提示，只有 bfcache 恢復�
   for (const persisted of [false, true]) {
     const env = createEnvironment();
     const video = new env.FakeVideoElement();
-    env.wheel(video);
-    env.wheel(video, { altKey: true });
+    env.wheel(video, { deltaY: 100 });
     env.dispatchWindow('pagehide', { persisted });
-    assert.deepEqual(env.settingsWrites, [{ targetLufs: -17, volume: 35, muted: false }]);
+    assert.deepEqual(env.settingsWrites, [{ targetLufs: -14, masterVolume: 95, muted: false }]);
     assert.equal(env.timers.size, 0);
     assert.equal(env.body.children.length, 0);
-    assert.equal(env.wheel(video, { altKey: true }).defaultPrevented, persisted);
+    if (persisted) env.dispatchWindow('pageshow', { persisted });
+    assert.equal(env.wheel(video, { deltaY: 100 }).defaultPrevented, persisted);
     env.flushTimers();
-    assert.equal(env.getSavedSettings().volume, persisted ? 40 : 35);
+    assert.equal(env.getSavedSettings().masterVolume, persisted ? 90 : 95);
   }
 });
 
-test('預設及舊固定模式都自動量測；保留原百分比作備用，Shift 只調目標響度', async () => {
+test('忽略舊備用音量設定；播放音量歸零再調回不丟失量測', async () => {
   for (const saved of [{}, { mode: 'fixed', volume: 42, targetLufs: -16 }]) {
     const audio = createAudioRig();
     const env = createEnvironment(saved, { audio });
     const video = new env.FakeVideoElement();
     const streams = audio.prepare(video);
-    const fallback = saved.volume ?? 30;
-    const target = saved.targetLufs ?? -18;
+    const target = saved.targetLufs ?? -14;
     video.paused = false;
     env.addCurrentVideo(video);
     env.dispatchDocument('playing', { target: video });
     await settleAudio();
-    assert.equal(video.volume, (fallback / 100) ** 2);
+    assert.ok(video.volume > 0 && video.volume < 0.1);
     playTone(streams[0], 1, -6);
-    assert.ok(video.volume > (fallback / 100) ** 2, '備用音量不應限制自動增益');
-    env.wheel(video);
-    assert.match(env.body.textContent, new RegExp(`${target + 1} LUFS.*自動調整中`));
+    assert.ok(video.volume > 0);
+    const normalized = video.volume;
+    for (let i = 0; i < 21; i++) env.wheel(video, { deltaY: 100 });
+    assert.equal(video.volume, 0);
+    assert.equal(video.muted, false);
+    assert.match(env.body.textContent, /0%.*播放音量/);
     env.advanceTime(300);
-    assert.deepEqual(env.settingsWrites, [{ targetLufs: target + 1, volume: fallback, muted: false }]);
+    assert.deepEqual(env.getSavedSettings(), { targetLufs: target, masterVolume: 0, muted: false });
+    env.wheel(video);
+    assert.equal(video.volume, normalized * 0.05);
+    assert.equal(streams.length, 1);
   }
 });
 
-test('從選單調整備用百分比不改既有響度或解除靜音', () => {
-  const env = createEnvironment({ mode: 'lufs', targetLufs: -16, muted: true }, { promptResult: '47' });
-  const video = new env.FakeVideoElement();
-  env.addCurrentVideo(video);
-  env.dispatchDocument('playing', { target: video });
-  const ids = env.menuRegistrations.map(item => item.id);
-  assert.equal(ids.length, 4);
-  const fallback = env.menu(/備用音量：30%.*Shift.*Alt.*滾輪/);
-  fallback.callback();
-  assert.deepEqual(env.promptDefaults, [30]);
-  assert.deepEqual(env.getSavedSettings(), { targetLufs: -16, volume: 47, muted: true });
-  assert.equal(video.volume, 0.47 ** 2);
-  assert.equal(video.muted, true);
-  assert.equal(env.menu(/備用音量：47%/).id, fallback.id);
-  env.menu(/目標響度：-16 LUFS/);
-  env.menu(/已靜音/).callback();
-  env.menu(/未靜音/);
-  assert.deepEqual(env.menuRegistrations.map(item => item.id), ids);
-});
-
-test('LUFS 的 Shift + Alt 滾輪即時調整備用百分比，交錯調整目標後只合併寫入一次', () => {
-  const env = createEnvironment({ targetLufs: -16 });
-  const video = new env.FakeVideoElement();
-  const other = new env.FakeVideoElement();
-  env.addCurrentVideo(video);
-  env.addCurrentVideo(other);
-  const layer = new env.FakeElement();
-  const event = env.wheel(layer, { altKey: true, deltaY: 0, deltaX: 100 }, [layer, video]);
-  assert.equal(event.defaultPrevented, true);
-  assert.equal(video.volume, 0.25 ** 2);
-  assert.match(env.body.textContent, /25%.*備用音量/);
-  assert.doesNotMatch(env.body.textContent, /LUFS/);
-  env.advanceTime(240);
-  env.wheel(video);
-  assert.match(env.body.textContent, /-15 LUFS.*暫用 25%/);
-  env.advanceTime(299);
-  assert.equal(env.settingsWrites.length, 0);
-  assert.equal(other.volume, 1);
-  env.advanceTime(1);
-  assert.deepEqual(env.settingsWrites, [{ targetLufs: -15, volume: 25, muted: false }]);
-  assert.equal(other.volume, 0.25 ** 2);
-  env.menu(/目標響度：-15 LUFS/);
-  env.menu(/備用音量：25%/);
-});
-
-test('備用音量選單讀取待存百分比；取消、非法輸入與離頁不遺失另一個待存目標', () => {
-  for (const input of ['48', '', null, '7%', 'Infinity']) {
-    const env = createEnvironment({ muted: true }, { promptResult: input });
+test('選單不再提供備用音量；精確輸入播放音量不改目標響度或解除靜音', () => {
+  for (const input of ['47', '', null, '7%', 'Infinity']) {
+    const env = createEnvironment({ targetLufs: -16, muted: true, volume: 30 }, { promptResult: input });
     const video = new env.FakeVideoElement();
+    env.addCurrentVideo(video);
+    env.dispatchDocument('playing', { target: video });
+    assert.equal(env.menuRegistrations.length, 4);
+    assert.doesNotMatch(env.menuRegistrations.map(row => row.label).join(), /備用音量/);
     env.wheel(video, { deltaY: 100 });
-    env.wheel(video, { altKey: true });
-    assert.match(env.body.textContent, /35%.*備用音量.*已靜音/);
-    env.menu(/備用音量/).callback();
-    assert.deepEqual(env.promptDefaults, [35]);
+    env.menu(/播放音量/).callback();
+    assert.deepEqual(env.promptDefaults, [95]);
     env.dispatchWindow('pagehide', { persisted: false });
-    assert.deepEqual(env.settingsWrites, [
-      { targetLufs: -19, volume: input === '48' ? 48 : 35, muted: true },
-    ]);
+    assert.deepEqual(env.settingsWrites, [{ targetLufs: -16, masterVolume: input === '47' ? 47 : 95, muted: true }]);
+    assert.equal(video.muted, true);
     assert.equal(env.timers.size, 0);
   }
 });
 
-test('偵錯面板呈現實際音量與響度，離頁時停止更新', async () => {
+test('量測失效時保留目前音量，逐步淡入且採用淡入期間更新的播放音量', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({}, { audio });
+  const env = createEnvironment({ masterVolume: 60 }, { audio });
   const video = new env.FakeVideoElement();
   video.paused = false;
-  env.addCurrentVideo(new env.FakeVideoElement());
   env.addCurrentVideo(video);
-  const streams = audio.prepare(video);
-  env.dispatchDocument('playing', { target: video });
-  await settleAudio();
-
-  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
-  const shortcut = env.muteShortcut({ code: 'KeyD', altKey: true });
-  assert.equal(shortcut.stopped, undefined);
-  env.menu(/^開啟音量偵錯$/).callback();
-  assert.match(env.body.textContent, /備用設定：30% · 目標：-18 LUFS\n狀態：等待量測\n實際音量：9\.0%/);
-  playTone(streams[0], 1, -6);
-  env.advanceTime(100);
-  assert.ok(video.volume > 0.09);
-  assert.ok(env.body.textContent.includes(`狀態：自動調整中\n實際音量：${(video.volume * 100).toFixed(1)}%`));
-  assert.match(env.body.textContent, /最近量測：-6\.0 LUFS/);
-
-  streams[0].audio.onended();
-  env.advanceTime(100);
-  assert.match(env.body.textContent, /狀態：使用備用音量\n實際音量：9\.0% · 未靜音/);
-  env.dispatchWindow('pagehide', { persisted: true });
-  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
-  assert.equal(env.timers.size, 0);
-  env.dispatchWindow('pageshow', { persisted: true });
-  assert.match(env.body.textContent, /音量偵錯/);
-  env.menu(/^關閉音量偵錯$/).callback();
-  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
-  assert.equal(env.timers.size, 0);
-});
-
-test('已開啟的偵錯面板自動顯示，沒有可見影片時也可關閉', () => {
-  const env = createEnvironment({}, { debugEnabled: true });
-  assert.match(env.body.textContent, /沒有可見影片/);
-  env.menu(/^關閉音量偵錯$/).callback();
-  assert.equal(env.body.children.length, 0);
-  assert.equal(env.timers.size, 0);
-});
-
-test('已量測的影片維持自動增益，備用音量只在量測失效後接手', async () => {
-  const audio = createAudioRig();
-  const env = createEnvironment({ volume: 100 }, { audio, promptResult: '42' });
-  const video = new env.FakeVideoElement();
-  const waiting = new env.FakeVideoElement();
-  waiting.nativeMuted = true;
-  video.paused = false;
-  env.addCurrentVideo(video);
-  env.addCurrentVideo(waiting);
   const streams = audio.prepare(video);
   env.dispatchDocument('playing', { target: video });
   await settleAudio();
   playTone(streams[0], 1, -6);
   const measured = video.volume;
-  assert.ok(measured < 0.3);
-  env.wheel(video, { altKey: true, deltaY: 100 });
-  assert.match(env.body.textContent, /95%.*備用音量/);
-  assert.equal(video.volume, measured);
-  env.advanceTime(300);
-  assert.equal(video.volume, measured);
-  assert.equal(waiting.volume, 0.95 ** 2);
-  env.menu(/備用音量：95%/).callback();
-  assert.equal(video.volume, measured);
-  assert.equal(waiting.muted, true);
-  assert.equal(waiting.volume, 0.42 ** 2);
-  assert.equal(streams.length, 1);
+  assert.ok(Math.abs(measured - 0.398 * 0.6) < 0.004);
   streams[0].audio.onended();
-  assert.equal(video.volume, 0.42 ** 2);
-  assert.deepEqual(env.getSavedSettings(), { targetLufs: -18, volume: 42, muted: false });
+  assert.equal(video.volume, measured, '失效時不可直接跳到未調整音量');
+  env.advanceTime(150);
+  assert.ok(video.volume > measured && video.volume < 0.6);
+  env.wheel(video, { deltaY: 100 });
+  assert.match(env.body.textContent, /55%.*未套用響度調整/);
+  env.advanceTime(150);
+  assert.equal(video.volume, 0.55);
+  assert.equal(video.muted, false);
+  assert.equal(streams.length, 1);
 });
 
-test('備用快捷鍵不接管其他組合或影片外事件，觸控板殘值不跨用，音量限制在 0～100%', () => {
-  for (const [start, deltaY, limit] of [[98, -40, 100], [2, 40, 0]]) {
-    const env = createEnvironment({ volume: start });
-    const video = new env.FakeVideoElement();
-    for (const invalid of [
-      { shiftKey: false }, { ctrlKey: true }, { metaKey: true }, { isTrusted: false },
-      { cancelable: false }, { clientX: 600 }, { deltaY: 0 },
-    ]) {
-      assert.equal(env.wheel(video, { altKey: true, ...invalid }).defaultPrevented, false);
-    }
-    assert.equal(env.wheel(new env.FakeElement(), { altKey: true }).defaultPrevented, false);
-    env.wheel(video, { deltaY });
-    env.wheel(video, { altKey: true, deltaY });
-    assert.equal(env.body.children.length, 0);
-    env.wheel(video, { altKey: true, deltaY });
-    assert.match(env.body.textContent, new RegExp(`${limit}%.*備用音量`));
-    env.advanceTime(300);
-    assert.deepEqual(env.getSavedSettings(), { targetLufs: -18, volume: limit, muted: false });
-    env.wheel(video, { altKey: true, deltaY, deltaMode: 1 });
-    env.advanceTime(300);
-    assert.equal(env.settingsWrites.length, 1);
-  }
+test('偵錯面板更新量測、淡入和直通音量，關閉或離頁即清除', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ masterVolume: 60 }, { audio });
+  const idle = new env.FakeVideoElement();
+  const video = new env.FakeVideoElement();
+  video.paused = false;
+  env.addCurrentVideo(idle);
+  env.addCurrentVideo(video);
+  const streams = audio.prepare(video);
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
+
+  const shortcut = env.muteShortcut({ code: 'KeyD', altKey: true });
+  assert.equal(shortcut.stopped, undefined);
+  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
+  env.menu(/^開啟音量偵錯$/).callback();
+  assert.match(env.body.textContent, /播放設定：60% · 目標：-14 LUFS\n狀態：起播淡入中 · 等待量測\n實際音量：2\.0%/);
+  env.advanceTime(350);
+  const startupVolume = video.volume;
+  assert.ok(startupVolume > 0.02 && startupVolume < 0.239);
+  playTone(streams[0], 0.41, -6);
+  const firstVolume = video.volume;
+  assert.ok(firstVolume > startupVolume && firstVolume < 0.239);
+  env.advanceTime(100);
+  assert.equal(video.volume, firstVolume, '開始正規化後不再沿用起播淡入計時器');
+  assert.match(env.body.textContent, /狀態：自動調整淡入中/);
+  playTone(streams[0], 0.1, -6);
+  assert.ok(video.volume > firstVolume && video.volume < 0.2);
+  playTone(streams[0], 0.3, -6);
+  env.advanceTime(100);
+  assert.match(env.body.textContent, /狀態：自動調整中\n實際音量：23\.9%/);
+  assert.match(env.body.textContent, /最近量測：-6\.0 LUFS/);
+
+  streams[0].audio.onended();
+  env.advanceTime(100);
+  assert.match(env.body.textContent, /狀態：直通淡入中/);
+  env.advanceTime(300);
+  assert.match(env.body.textContent, /狀態：直通（無法量測）\n實際音量：60\.0% · 未靜音/);
+
+  env.dispatchWindow('pagehide', { persisted: true });
+  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
+  assert.equal(env.timers.size, 0);
+  env.dispatchWindow('pageshow', { persisted: true });
+  assert.match(env.body.textContent, /音量偵錯/);
+  env.menu(/關閉音量偵錯/).callback();
+  assert.doesNotMatch(env.body.textContent, /音量偵錯/);
+  assert.equal(env.timers.size, 0);
 });
 
-test('自動響度每格 1 LU，範圍 -30～-10；精確輸入沿用待存值，不解除靜音', () => {
-  for (const [start, deltaY, limit] of [[-11, -100, -10], [-29, 100, -30]]) {
-    const env = createEnvironment({ targetLufs: start, muted: true }, { promptResult: '-21' });
-    const video = new env.FakeVideoElement();
-    env.wheel(video, { deltaY });
-    env.wheel(video, { deltaY });
-    assert.match(env.body.textContent, new RegExp(`${limit} LUFS`));
+test('已開啟的偵錯面板自動顯示，沒有可見影片時也可從選單關閉', () => {
+  const env = createEnvironment({}, { debugEnabled: true });
+  assert.match(env.body.textContent, /沒有可見影片/);
+  env.menu(/關閉音量偵錯/).callback();
+  assert.equal(env.body.children.length, 0);
+  assert.equal(env.timers.size, 0);
+});
+
+test('換源取消舊的淡入，新來源立即以低音量開始量測', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({ masterVolume: 50 }, { audio });
+  const video = new env.FakeVideoElement();
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  assert.ok(video.volume > 0 && video.volume < 0.05);
+  env.advanceTime(150);
+  assert.ok(video.volume > 0.25 && video.volume < 0.5);
+  env.dispatchDocument('emptied', { target: video });
+  const streams = audio.prepare(video);
+  env.dispatchDocument('loadedmetadata', { target: video });
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  env.advanceTime(300);
+  assert.ok(video.volume > 0 && video.volume < 0.15);
+  playTone(streams[0], 1, -6);
+  assert.ok(Math.abs(video.volume - 0.398 * 0.5) < 0.004);
+});
+
+test('連續跳轉保留目前增益，每次只用新片段的樣本重新量測', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({}, { audio, debugEnabled: true });
+  const video = new env.FakeVideoElement();
+  const streams = audio.prepare(video);
+  video.paused = false;
+  env.addCurrentVideo(video);
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(streams[0], 3, -12);
+  const before = video.volume;
+  assert.ok(Math.abs(before - 0.794) < 0.004);
+
+  video.seeking = true;
+  env.dispatchDocument('waiting', { target: video });
+  env.dispatchDocument('seeking', { target: video });
+  assert.equal(streams[0].audio.readyState, 'ended');
+  assert.equal(video.volume, before);
+  env.advanceTime(100);
+  assert.match(env.body.textContent, /跳轉中 · 保留增益/);
+
+  video.seeking = false;
+  env.dispatchDocument('seeked', { target: video });
+  await settleAudio();
+  playTone(streams[1], 0.2, 0);
+  assert.equal(video.volume, before);
+  video.seeking = true;
+  env.dispatchDocument('seeking', { target: video });
+  video.seeking = false;
+  env.dispatchDocument('seeked', { target: video });
+  await settleAudio();
+  env.advanceTime(100);
+  assert.match(env.body.textContent, /重新量測中 · 保留增益/);
+  playTone(streams[2], 0.3, -6);
+  assert.equal(video.volume, before);
+  playTone(streams[2], 0.11, -6);
+  assert.ok(video.volume < before - 0.1 && video.volume > 0.398);
+  playTone(streams[2], 1, -6);
+  assert.ok(Math.abs(video.volume - 0.398) < 0.004);
+});
+
+test('跳轉中換源時捨棄保留的增益，新影片重新淡入', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({}, { audio });
+  const video = new env.FakeVideoElement();
+  const streams = audio.prepare(video);
+  video.paused = false;
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  playTone(streams[0], 1, -6);
+  video.seeking = true;
+  env.dispatchDocument('seeking', { target: video });
+  env.changeSrc(video, 'https://example.com/next.mp4');
+  env.dispatchDocument('emptied', { target: video });
+  assert.equal(video.volume, 0);
+
+  video.seeking = false;
+  env.dispatchDocument('loadedmetadata', { target: video });
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  assert.ok(video.volume > 0 && video.volume < 0.05);
+  playTone(streams[1], 1, -12);
+  assert.ok(Math.abs(video.volume - 0.794) < 0.004);
+});
+
+test('首筆量測較低時從當下音量平順下調，途中失效則從當下音量淡入直通', async () => {
+  const audio = createAudioRig();
+  const env = createEnvironment({}, { audio });
+  const video = new env.FakeVideoElement();
+  video.paused = false;
+  const streams = audio.prepare(video);
+  env.dispatchDocument('playing', { target: video });
+  await settleAudio();
+  env.advanceTime(1000);
+  const before = video.volume;
+  playTone(streams[0], 0.41, -6);
+  const measured = video.volume;
+  assert.ok(measured < before && measured > 0.4);
+  streams[0].audio.onended();
+  assert.equal(video.volume, measured);
+  env.advanceTime(150);
+  assert.ok(video.volume > measured && video.volume < 1);
+  env.advanceTime(150);
+  assert.equal(video.volume, 1);
+});
+
+test('目標響度選單預設 -14 LUFS，輸入限制在 -30～-10，不改播放音量或靜音', () => {
+  for (const [input, limit] of [['-5', -10], ['-35', -30]]) {
+    const env = createEnvironment({ masterVolume: 60, muted: true }, { promptResult: input });
     env.menu(/目標響度/).callback();
-    env.flushTimers();
-    assert.deepEqual(env.promptDefaults, [limit]);
-    assert.deepEqual(env.settingsWrites, [{ volume: 30, muted: true, targetLufs: -21 }]);
+    assert.deepEqual(env.promptDefaults, [-14]);
+    assert.deepEqual(env.settingsWrites, [{ masterVolume: 60, muted: true, targetLufs: limit }]);
   }
   for (const invalid of ['', 'abc', '-20dB', null]) {
     const env = createEnvironment({}, { promptResult: invalid });
@@ -1904,7 +1936,7 @@ test('自動響度每格 1 LU，範圍 -30～-10；精確輸入沿用待存值�
 
 test('BS.1770 校準：997 Hz 單聲道、反相立體聲、高頻加權、LFE 排除及環繞權重', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 100, targetLufs: -24 }, { audio });
+  const env = createEnvironment({ targetLufs: -24 }, { audio });
   const video = new env.FakeVideoElement();
   const captures = audio.prepare(video);
   video.paused = false;
@@ -1919,7 +1951,7 @@ test('BS.1770 校準：997 Hz 單聲道、反相立體聲、高頻加權、LFE �
     await settleAudio();
     const stream = captures.at(-1);
     playTone(stream, 0.3, -12, hz, channels);
-    assert.equal(video.volume, 1, '400ms 前維持備用音量');
+    assert.ok(video.volume > 0 && video.volume < 0.1, '有足夠樣本前維持低音量');
     playTone(stream, 1.2, -12, hz, channels);
     const output = expected + 20 * Math.log10(video.volume);
     assert.ok(Math.abs(output + 24) < 0.12, `${hz} Hz ${channels}: ${output} LUFS`);
@@ -1930,7 +1962,7 @@ test('BS.1770 校準：997 Hz 單聲道、反相立體聲、高頻加權、LFE �
 
 test('3 秒響度抑制短暫安靜後的回升，400ms 響度壓低突增，靜音不放大且增益不超過原聲', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 100 }, { audio, simulateMediaEvents: true });
+  const env = createEnvironment({ targetLufs: -18 }, { audio, simulateMediaEvents: true });
   const video = new env.FakeVideoElement();
   video.paused = false;
   env.addCurrentVideo(video);
@@ -1953,46 +1985,51 @@ test('3 秒響度抑制短暫安靜後的回升，400ms 響度壓低突增，靜
   playTone(stream, 0.5, -6);
   assert.ok(video.volume < 0.34, '短時間突增不能等完整 3 秒才壓低');
   env.wheel(video, { deltaY: 100 });
-  assert.match(env.body.textContent, /-19 LUFS.*調整中/);
+  assert.match(env.body.textContent, /95%.*調整中/);
   env.advanceTime(300);
-  assert.ok(video.volume < 0.34, '保存目標不應把正在調整的影片重設至 100%');
+  assert.ok(video.volume < 0.34, '保存播放音量不應重設正在調整的增益');
   playTone(stream, 1, -6);
-  assert.ok(Math.abs(video.volume - 0.224) < 0.004);
-  assert.deepEqual(env.settingsWrites, [{ targetLufs: -19, volume: 100, muted: false }]);
+  assert.ok(Math.abs(video.volume - 0.2512 * 0.95) < 0.004);
+  assert.deepEqual(env.settingsWrites, [{ targetLufs: -18, masterVolume: 95, muted: false }]);
 });
 
-test('無 API、跨來源、無音軌、模組失敗或無樣本時沿用備用音量，釋放捕獲資源', async () => {
-  for (const reason of ['unsupported', 'denied', 'silent', 'blocked', 'timeout', 'ended', 'processorerror']) {
-    const audio = createAudioRig({ blockModule: reason === 'blocked' });
-    const env = createEnvironment({ volume: 45 }, { audio });
+test('無法量測時淡入設定音量並釋放捕獲資源', async () => {
+  for (const reason of ['unsupported', 'protected', 'denied', 'silent', 'blocked', 'timeout', 'zero samples', 'suspended', 'processorerror']) {
+    const audio = createAudioRig({ blockModule: reason === 'blocked', suspended: reason === 'suspended' });
+    const env = createEnvironment({ masterVolume: 45 }, { audio });
     const video = new env.FakeVideoElement();
     const captures = reason === 'unsupported' ? [] : audio.prepare(video, {
       denied: reason === 'denied', silent: reason === 'silent',
     });
+    if (reason === 'protected') video.mediaKeys = {};
     video.paused = false;
     env.dispatchDocument('playing', { target: video });
     await settleAudio();
-    if (reason === 'ended' || reason === 'processorerror') {
-      const stream = captures[0];
-      playTone(stream, 1, -2);
-      assert.notEqual(video.volume, 0.45 ** 2);
-      if (reason === 'ended') stream.audio.onended();
-      else stream.node.onprocessorerror();
+    assert.ok(video.volume > 0 && video.volume < 0.45, reason);
+    if (reason === 'processorerror') captures[0].node.onprocessorerror();
+    if (reason === 'zero samples') playTone(captures[0], 3, -Infinity);
+    if (['timeout', 'zero samples', 'suspended'].includes(reason)) {
+      env.advanceTime(2999);
+      assert.equal(video.volume, 0.45, reason);
+      assert.equal(audio.contexts.length, 1, reason);
+      assert.notEqual(audio.contexts[0].state, 'closed', reason);
+      env.advanceTime(1);
+    } else {
+      env.advanceTime(150);
+      assert.ok(video.volume > 0 && video.volume < 0.45, reason);
+      env.advanceTime(150);
     }
-    env.advanceTime(5000);
-    assert.equal(video.volume, 0.45 ** 2, reason);
-    assert.equal(video.muted, false);
+    assert.equal(video.volume, 0.45, reason);
+    assert.equal(video.muted, false, reason);
     assert.ok(audio.contexts.every(context => context.state === 'closed'), reason);
     assert.ok(captures.every(s => s.getTracks().every(t => t.readyState === 'ended')), reason);
     assert.equal(audio.modules.size, 0);
-    env.wheel(video);
-    assert.match(env.body.textContent, /-17 LUFS.*45%/);
   }
 });
 
 test('只量測播放中影片，靜音、暫停、換源、移除及 bfcache 釋放資源並拒絕舊回呼', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 80 }, { audio });
+  const env = createEnvironment({}, { audio });
   const video = new env.FakeVideoElement();
   const idle = new env.FakeVideoElement();
   const streams = audio.prepare(video);
@@ -2005,12 +2042,12 @@ test('只量測播放中影片，靜音、暫停、換源、移除及 bfcache �
   assert.equal(idleStreams.length, 0);
   assert.equal(streams[0].picture.readyState, 'ended');
   playTone(streams[0], 1.2, -6);
-  assert.ok(video.volume < 0.3);
+  assert.ok(Math.abs(video.volume - 0.398) < 0.004);
   const stale = streams[0].node.port.onmessage;
   env.menu(/未靜音/).callback();
   assert.equal(video.muted, true);
   stale({ data: 1 });
-  assert.equal(video.volume, 0.8 ** 2);
+  assert.equal(video.volume, 0);
   assert.equal(streams[0].audio.readyState, 'ended');
   for (const kind of ['audio', 'video']) {
     const extra = streams[0].replaceSource(kind);
@@ -2048,25 +2085,25 @@ test('只量測播放中影片，靜音、暫停、換源、移除及 bfcache �
   assert.equal(env.timers.size, 0);
 });
 
-test('讀取器中途不再傳回樣本時，撤銷過期增益且不等待下一個播放事件', async () => {
+test('讀取器中途不再傳回樣本時，淡入播放音量且不等待下一個播放事件', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 70 }, { audio });
+  const env = createEnvironment({ masterVolume: 70 }, { audio });
   const video = new env.FakeVideoElement();
   const streams = audio.prepare(video);
   video.paused = false;
   env.dispatchDocument('playing', { target: video });
   await settleAudio();
   playTone(streams[0], 1, -6);
-  assert.ok(video.volume < 0.3);
-  env.advanceTime(6100);
-  assert.equal(video.volume, 0.7 ** 2);
+  assert.ok(Math.abs(video.volume - 0.398 * 0.7) < 0.004);
+  env.advanceTime(6300);
+  assert.equal(video.volume, 0.7);
   assert.equal(streams[0].audio.readyState, 'ended');
   assert.equal(env.timers.size, 0);
 });
 
-test('直播串流只釋放音軌副本；量測中斷時恢復備用音量，不關閉網站的原始音軌', async () => {
+test('直播串流只釋放音軌副本；量測中斷時淡入，不關閉網站的原始音軌', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 90 }, { audio });
+  const env = createEnvironment({ masterVolume: 90 }, { audio });
   const video = new env.FakeVideoElement();
   const copy = { readyState: 'live', stop() { this.readyState = 'ended'; } };
   const original = { ...copy, clone() { return copy; } };
@@ -2076,17 +2113,18 @@ test('直播串流只釋放音軌副本；量測中斷時恢復備用音量，�
   await settleAudio();
   const context = audio.contexts[0];
   playTone(context.stream, 1, -6);
-  assert.ok(video.volume < 0.3);
+  assert.ok(Math.abs(video.volume - 0.398 * 0.9) < 0.004);
   context.state = 'suspended';
   context.onstatechange();
-  assert.equal(video.volume, 0.9 ** 2);
+  env.advanceTime(300);
+  assert.equal(video.volume, 0.9);
   assert.equal(original.readyState, 'live');
   assert.equal(copy.readyState, 'ended');
 });
 
 test('瀏覽器暫停 AudioContext 時等可信操作，兩支播放影片獨立調整且不重複建立工作', async () => {
   const audio = createAudioRig({ suspended: true });
-  const env = createEnvironment({ volume: 100 }, { audio });
+  const env = createEnvironment({}, { audio });
   const videos = [new env.FakeVideoElement(), new env.FakeVideoElement()];
   const streams = videos.map(video => audio.prepare(video));
   for (const video of videos) {
@@ -2103,8 +2141,8 @@ test('瀏覽器暫停 AudioContext 時等可信操作，兩支播放影片獨立
   assert.deepEqual(streams.map(group => group.length), [1, 1]);
   playTone(streams[0][0], 1, -6);
   playTone(streams[1][0], 1, -12);
-  assert.ok(Math.abs(videos[0].volume - 0.251) < 0.004);
-  assert.ok(Math.abs(videos[1].volume - 0.501) < 0.004);
+  assert.ok(Math.abs(videos[0].volume - 0.398) < 0.004);
+  assert.ok(Math.abs(videos[1].volume - 0.794) < 0.004);
   env.dispatchWindow('pagehide', { persisted: false });
   assert.equal(audio.contexts[0].state, 'closed');
   assert.ok(streams.every(group => group[0].audio.readyState === 'ended'));
@@ -2120,7 +2158,7 @@ test('X 的原生音訊幀與禁止 Worklet 的頁面共用響度校準，換源
         this.readable = new ReadableStream({ start(controller) { frames = controller; } });
       }
     };
-    const env = createEnvironment({ volume: 100 }, { audio, hostname });
+    const env = createEnvironment({}, { audio, hostname });
     const video = new env.FakeVideoElement();
     const captures = audio.prepare(video);
     video.paused = false;
@@ -2140,21 +2178,21 @@ test('X 的原生音訊幀與禁止 Worklet 的頁面共用響度校準，換源
       });
     }
     await settleAudio();
-    assert.ok(Math.abs(20 * Math.log10(video.volume) + 6) < 0.12, `${hostname} ${sampleRate} Hz`);
+    assert.ok(Math.abs(20 * Math.log10(video.volume) + 2) < 0.12, `${hostname} ${sampleRate} Hz`);
     assert.equal(released, 60);
     assert.equal(audio.modules.size, 0);
     env.dispatchDocument('emptied', { target: video });
     await settleAudio();
-    assert.equal(video.volume, 1);
+    assert.equal(video.volume, 0);
     assert.equal(captures[0].audio.readyState, 'ended');
     assert.equal(frames.desiredSize, 0);
     assert.equal(env.settingsWrites.length, 0);
   }
 });
 
-test('X 不允許 Worklet 且瀏覽器沒有音訊幀 API 時，仍能量測反相立體聲並用滾輪調整 LUFS', async () => {
+test('X 不允許 Worklet 且瀏覽器沒有音訊幀 API 時，仍能量測反相立體聲並調整播放音量', async () => {
   const audio = createAudioRig({ blockModule: true, suspended: true });
-  const env = createEnvironment({ volume: 100 }, { audio, hostname: 'x.com' });
+  const env = createEnvironment({}, { audio, hostname: 'x.com' });
   const video = new env.FakeVideoElement();
   const streams = audio.prepare(video);
   env.addCurrentVideo(video);
@@ -2167,19 +2205,16 @@ test('X 不允許 Worklet 且瀏覽器沒有音訊幀 API 時，仍能量測反�
   assert.equal(streams.length, 1);
   const stream = streams[0];
   playTone(stream, 1, -6, 1000, [1, -1]);
-  assert.ok(Math.abs(video.volume - 0.251) < 0.004);
+  assert.ok(Math.abs(video.volume - 0.398) < 0.004);
   env.wheel(video, { deltaY: 100 });
-  assert.match(env.body.textContent, /-19 LUFS.*自動調整中/);
+  assert.match(env.body.textContent, /95%.*自動調整中/);
   playTone(stream, 1, -6, 1000, [1, -1]);
-  assert.ok(Math.abs(video.volume - 0.224) < 0.004);
-  const measured = video.volume;
-  env.wheel(video, { altKey: true, deltaY: 100 });
+  assert.ok(Math.abs(video.volume - 0.398 * 0.95) < 0.004);
   env.advanceTime(300);
-  assert.equal(video.volume, measured);
-  assert.deepEqual(env.getSavedSettings(), { volume: 95, muted: false, targetLufs: -19 });
+  assert.deepEqual(env.getSavedSettings(), { masterVolume: 95, muted: false, targetLufs: -14 });
 
   env.dispatchDocument('emptied', { target: video });
-  assert.equal(video.volume, 0.95 ** 2);
+  assert.equal(video.volume, 0);
   assert.equal(stream.node.onaudioprocess, null);
   assert.equal(stream.disconnected, true);
   assert.equal(stream.audio.readyState, 'ended');
@@ -2189,18 +2224,19 @@ test('X 不允許 Worklet 且瀏覽器沒有音訊幀 API 時，仍能量測反�
   env.dispatchDocument('keydown', { isTrusted: true });
   await settleAudio();
   playTone(streams[1], 1, -6, 1000, [1]);
-  assert.ok(Math.abs(video.volume - 0.317) < 0.004, '聲道數不明時不得將單聲道音量計入兩次');
+  assert.ok(Math.abs(video.volume - 0.562 * 0.95) < 0.004, '聲道數不明時不得將單聲道音量計入兩次');
 });
 
 test('X 同來源暫停再播放時恢復量測，但不重複解除平台靜音', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 100 }, { audio, hostname: 'x.com' });
+  const env = createEnvironment({}, { audio, hostname: 'x.com' });
   const video = new env.FakeVideoElement();
   const streams = audio.prepare(video);
   video.paused = false;
   env.dispatchDocument('playing', { target: video });
   await settleAudio();
   playTone(streams[0], 1, -6);
+  const priorGain = video.volume;
   video.paused = true;
   env.dispatchDocument('pause', { target: video });
   assert.equal(streams[0].audio.readyState, 'ended');
@@ -2208,8 +2244,9 @@ test('X 同來源暫停再播放時恢復量測，但不重複解除平台靜音
   video.paused = false;
   env.dispatchDocument('playing', { target: video });
   await settleAudio();
+  assert.equal(video.volume, priorGain);
   playTone(streams[1], 1, -12);
-  assert.ok(Math.abs(video.volume - 0.501) < 0.004);
+  assert.ok(video.volume > priorGain && video.volume < 0.794);
   video.muted = true;
   env.dispatchDocument('volumechange', { target: video });
   env.dispatchDocument('playing', { target: video });
@@ -2219,7 +2256,7 @@ test('X 同來源暫停再播放時恢復量測，但不重複解除平台靜音
 
 test('自動響度保留 X 同來源重入守衛，平台持續回寫後停止對抗', async () => {
   const audio = createAudioRig();
-  const env = createEnvironment({ volume: 100 }, {
+  const env = createEnvironment({}, {
     audio, hostname: 'x.com', simulateMediaEvents: true, replayPlayingAfterPlatformWrite: true,
   });
   const video = new env.FakeVideoElement();
@@ -2230,7 +2267,7 @@ test('自動響度保留 X 同來源重入守衛，平台持續回寫後停止�
   await settleAudio();
   playTone(streams[0], 1, -6);
   env.flushMediaEvents(20);
-  assert.ok(video.volume < 0.3);
+  assert.ok(Math.abs(video.volume - 0.398) < 0.004);
   assert.equal(streams.length, 1);
   env.setPlatformMediaState({ volume: 0.9, muted: true });
   video.volume = 0.7;

@@ -33,26 +33,27 @@
 >
 > 安裝後會自動調整響度，預設不靜音。將滑鼠移到影片上，按住以下按鍵滾動滾輪，向上調高、向下調低：
 >
-> - <kbd>Shift</kbd> + 滾輪：調整目標響度，每格 1 LU。
-> - <kbd>Shift</kbd>+<kbd>Alt</kbd> + 滾輪：調整備用音量，每格 5 個百分點。
+> - <kbd>Shift</kbd> + 滾輪：調整播放音量（0～100%，預設 100%），每格 5 個百分點。不論是否已測出響度，都會套用播放音量。
 >
 > 按 <kbd>Shift</kbd>+<kbd>M</kbd> 切換預設靜音，畫面上方會短暫顯示目前狀態。若上次開啟了靜音，新頁面第一次播放影片時會提醒一次。再按一次即可解除靜音。
 >
 > 設定會自動儲存。也可以從 Tampermonkey 選單直接輸入數值或切換靜音。若只想調整目前這支影片，請使用網站內建的音量滑桿。
 >
-> 從 Tampermonkey 選單切換音量偵錯面板。面板會即時顯示備用設定、實際音量、增益、最近量測的 LUFS，以及等待量測、自動調整或使用備用音量等狀態。
+> 從 Tampermonkey 選單切換音量偵錯面板。面板會即時顯示目前影片的播放設定、實際音量、增益、最近量測的 LUFS，以及等待量測、自動調整或淡入等狀態。
 >
-> **目標響度（預設 −18 LUFS）**
+> **目標響度（預設 −14 LUFS）**
 >
-> LUFS 是衡量聲音聽起來有多大聲的單位。在可調範圍內，數值越接近 0 越大聲。
+> LUFS 是衡量聲音聽起來有多大聲的單位。在可調範圍內，數值越接近 0 越大聲。可在 Tampermonkey 選單調整目標響度。
 >
-> - **−14 LUFS**：接近 [YouTube 常見的響度參考值](https://www.meterplugs.com/blog/2019/09/18/youtube-changes-loudness-reference-to-14-lufs.html)。
-> - **−18 LUFS**：建議日常觀看時先從這個值開始。
-> - **−22 LUFS**：適合夜間觀看或偏好較小音量時使用。
+> 可參考 [Spotify Premium 的響度正規化設定](https://support.spotify.com/us/artists/article/loudness-normalization/)：
 >
-> **備用音量（預設 30%）**
+> - **−11 LUFS**：Spotify「大聲」（Loud），適合較吵的環境。
+> - **−14 LUFS**：Spotify「一般」（Normal），也是本腳本的預設值，接近 [YouTube 常見的響度參考值](https://www.meterplugs.com/blog/2019/09/18/youtube-changes-loudness-reference-to-14-lufs.html)。
+> - **−19 LUFS**：Spotify「安靜」（Quiet），適合偏好較小音量時使用。
 >
-> 影片剛開始播放、還沒測出響度，或網站不允許讀取音訊時，才會使用備用音量。畫面顯示「自動調整中」時，調整備用音量不會改變目前的播放音量，也不會限制它的上限。
+> **等待量測與無法量測**
+>
+> 影片一開始播放就淡入，不必等到測出響度。量測成功後，會從當下的音量平順切換到自動調整的音量；若無法量測，則使用設定的播放音量。在同一支影片跳轉時會保留原本的增益，再依新片段的響度調整，不會重新從無聲淡入。
 
 ## NCC
 
@@ -79,7 +80,7 @@
 | :--- | :--- | :--- |
 | `remove-url-tracker.user.js` | `compileClearUrlsRules()`／`compileBraveRules()`／`compileFirefoxRules()` 將三個官方 JSON 來源統一成 provider 規則；`migrateLegacyRemoteCacheOnce()` 以版本標記一次清除八個舊快取鍵；`SITE_RULES`／`createLocalCleaningContext()`／`isLocalRemoval()` 執行站點限定規則；`initializeRemoteRuleSourcesOnce()`／`loadRemoteRuleSource()` 延後讀取來源並拒絕空規則或截短更新；`cleanQuery()`／`cleanURL()`／`cleanCurrentURL()` 清理查詢參數與商品連結末端追蹤標記並處理 SPA | `tests/remove-url-tracker.test.js` |
 | `copy-current-url.user.js` | metadata 以 `@noframes` 限制頂層執行；`copyCurrentUrl()` 複製與派送，快捷鍵排除 Alt／Meta 與重複事件，Threads 保留原網址；`convertToFxTwitter()` 透過 URL API 正規化 X/Twitter 網址；`convertToAmazonShort()` 簡化 Amazon 商品網址；`convertToShopeeShort()` 僅接受數字 ID 並統一兩種商品路徑；`convertToPancake()` 轉換 PChome 商品網址；`convertToYahooShare()` 取得 Yahoo 官方分享網址；不向 X 介面注入 Icon | `tests/copy-current-url.test.js` |
-| `social-media-volume-fix.user.js` | `registerMenu()`／`promptLevel()`／`handleVolumeWheel()` 調整目標響度與備用音量；`handleMuteShortcut()`／`toggleMute()` 切換預設靜音；`showVolumeOsd()`／`showMuteOsd()` 顯示音量與靜音提示；`flushWheelVolume()`／`syncToPage()`／`syncVideo()` 保存與同步；`prepareVideoCors()` 準備音訊來源；`startMeter()`／`readAudioBuffers()`／`createPowerMeter()`／`adjustLoudness()`／`stopMeter()` 本機響度量測；`handleMediaStateChange()` 處理播放與平台回寫；`processVideoScanQueue()` 逐幀掃描影片 | `tests/social-media-volume-fix.test.js` |
+| `social-media-volume-fix.user.js` | `registerMenu()`／`promptLevel()`／`handleVolumeWheel()` 調整播放音量與目標響度；`handlePlaybackShortcut()` 處理靜音快捷鍵；`showVolumeOsd()`／`showMuteOsd()` 顯示音量與靜音提示；`updateDebugOverlay()` 顯示即時音量與量測狀態；`flushWheelVolume()`／`syncToPage()`／`syncVideo()` 保存與同步；`prepareVideoCors()` 準備音訊來源；`startMeter()`／`readAudioBuffers()`／`createPowerMeter()`／`adjustLoudness()`／`stopMeter()` 本機響度量測；`rampDirectGain()` 無法量測時淡入；`handleMediaStateChange()` 處理播放與平台回寫；`processVideoScanQueue()` 逐幀掃描影片 | `tests/social-media-volume-fix.test.js` |
 | `bypass-medium-paywall.user.js` | `isServiceUrl()` 服務站辨識；`redirect()` 跳轉 | `tests/bypass-medium-paywall.test.js` |
 | `threads-auto-reveal-spoiler.user.js` | metadata `@noframes` 與 runtime 防線限制頂層執行；`queueScan()` 以同一套分幀 traversal 掃描初始與動態內容；`queueScanContinuation()` 僅續接目前 active root；`isSpoilerLabel()` 以短標籤快速路徑支援六種文案；`clickIfNeeded()` 隔離單一按鈕點擊失敗 | `tests/threads-auto-reveal-spoiler.test.js` |
 | `gemini-fixed-mode.user.js` | metadata `@noframes` 與 runtime 防線排除 `/_/bscframe` 重複實例；`findModeOption()`／`switchToMode()` 固定三模型；`waitForThinkingOption()`／`syncExtendedThinking()` 獨立同步延伸思考且缺少選項即失敗；`attemptAutoSwitch()` 維持同輪單次同步與三次重試；`updateMainMenuLabel()`／`updateThinkingMenuLabel()` 沿用首次回傳 ID 原地更新兩列 | `tests/gemini-fixed-mode.test.js` |
