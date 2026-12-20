@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         社群媒體影片音量鎖定
 // @namespace    https://chris.taipei
-// @version      0.1.8
+// @version      0.2.0
 // @description  自動平衡 Facebook、Instagram、Threads、X 影片響度，可用快捷鍵調整播放音量
 // @author       chris1004tw
 // @match        https://*.facebook.com/*
