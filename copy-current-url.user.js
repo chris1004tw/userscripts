@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         複製當前網址
 // @namespace    https://chris.taipei
-// @version      0.4.8
-// @description  按下 Ctrl+Shift+C 複製當前網址（X/Twitter、Amazon.co.jp、PChome、Shopee 與 Yahoo 新聞網址轉換）
+// @version      0.4.9
+// @description  按下 Ctrl+Shift+C 複製當前網址（X/Twitter、Amazon 各國商城、PChome、Shopee 與 Yahoo 新聞網址轉換）
 // @author       chris1004tw
 // @match        *://*/*
 // @noframes
@@ -169,36 +169,32 @@
         return parsed.href;
     }
 
-    /**
-     * 判斷目前頁面是否為日本 Amazon。
-     *
-     * @returns {boolean} hostname 精確為 amazon.co.jp 或 www.amazon.co.jp 時回傳 true。
-     * 此函式只讀取 location，無副作用。
-     */
-    function isAmazonJapan() {
-        const host = window.location.hostname;
-        return host === 'amazon.co.jp' || host === 'www.amazon.co.jp';
-    }
+    // 僅接受商城主網域及 www，不以任意國碼或子網域推測商城。
+    const AMAZON_STORES = [
+        'amazon.com', 'amazon.ca', 'amazon.com.mx', 'amazon.com.br',
+        'amazon.co.uk', 'amazon.ie', 'amazon.de', 'amazon.fr', 'amazon.es', 'amazon.it',
+        'amazon.nl', 'amazon.com.be', 'amazon.pl', 'amazon.se', 'amazon.com.tr',
+        'amazon.ae', 'amazon.sa', 'amazon.eg', 'amazon.co.za',
+        'amazon.in', 'amazon.co.jp', 'amazon.sg', 'amazon.com.au',
+    ];
 
     /**
-     * 將日本 Amazon 商品網址轉換為只保留 ASIN 的標準短網址。
+     * 將 Amazon 商品網址簡化為原商城的十碼 ASIN 短網址。
      *
-     * 設計意圖：商品標題、推薦來源、工作階段路徑與查詢參數不影響商品識別，
-     * 因此僅保留 dp 路徑與固定為十碼的 ASIN，產生穩定且可分享的網址。
-     *
-     * @param {string} url 原始 Amazon.co.jp 網址。
-     * @returns {string} 可辨識商品頁時回傳 https://www.amazon.co.jp/dp/ASIN，否則回傳原網址。
+     * @param {string} url 原始 Amazon 網址。
+     * @param {string} store 已確認的商城主網域，不含 www。
+     * @returns {string} 商品頁回傳原商城的 /dp/ASIN 網址，否則回傳原網址。
      * @throws {TypeError} 傳入無法由 URL API 解析的字串時拋出。
      * 此函式無副作用。
      */
-    function convertToAmazonShort(url) {
+    function convertToAmazonShort(url, store) {
         const parsed = new URL(url);
         const match = parsed.pathname.match(
             /\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i
         );
 
         return match
-            ? `https://www.amazon.co.jp/dp/${match[1].toUpperCase()}`
+            ? `https://www.${store}/dp/${match[1].toUpperCase()}`
             : url;
     }
 
@@ -296,13 +292,14 @@
     function copyCurrentUrl() {
         // 從目前文件即時讀取，避免依賴 userscript window 的 Location 包裝。
         let url = document.URL;
+        const domain = window.location.hostname.replace(/^www\./, '');
         let notificationTitle = '已複製網址！';
 
         if (isXTwitter()) {
             url = convertToFxTwitter(url);
             notificationTitle = '已複製 fxTwitter 網址！';
-        } else if (isAmazonJapan()) {
-            const shortUrl = convertToAmazonShort(url);
+        } else if (AMAZON_STORES.includes(domain)) {
+            const shortUrl = convertToAmazonShort(url, domain);
             if (shortUrl !== url) {
                 url = shortUrl;
                 notificationTitle = '已複製 Amazon 短網址！';

@@ -497,6 +497,34 @@ test('相似但非 Threads 的 hostname 不得轉成 vxthreads.com', () => {
   }]);
 });
 
+test('Amazon 美國站中文商品頁複製與通知都保留美國站和 ASIN', async () => {
+  const input = 'https://www.amazon.com/-/zh_TW/Anker-MagSafe-%E5%8F%AF%E6%8A%98%E7%96%8A%E6%97%85%E8%A1%8C%E8%A8%AD%E8%A8%88-iPhone-%E7%B3%BB%E5%88%97%E3%80%81AirPods%E3%80%81Apple/dp/B0D8PTGKSM';
+  const environment = runCopyUrlScript(input);
+  triggerTrustedCopyShortcut(environment);
+  await Promise.resolve();
+
+  const expected = 'https://www.amazon.com/dp/B0D8PTGKSM';
+  assert.deepEqual(environment.clipboardWrites, [{ value: expected, type: 'text' }]);
+  const notification = environment.document.body.children[0];
+  assert.equal(notification.children[0].textContent, '已複製 Amazon 短網址！');
+  assert.equal(notification.children[1].textContent, expected);
+});
+
+test('Amazon 各商城的 gp/product 連結轉成原商城的 HTTPS 商品短網址', () => {
+  for (const suffix of [
+    'com', 'ca', 'com.mx', 'com.br', 'co.uk', 'ie', 'de', 'fr', 'es', 'it', 'nl', 'com.be',
+    'pl', 'se', 'com.tr', 'ae', 'sa', 'eg', 'co.za', 'in', 'co.jp', 'sg', 'com.au',
+  ]) {
+    const input = `http://amazon.${suffix}/gp/product/b0d8ptgksm/ref=share?tag=example#details`;
+    const environment = runCopyUrlScript(input);
+    triggerTrustedCopyShortcut(environment);
+    assert.deepEqual(environment.clipboardWrites, [{
+      value: `https://www.amazon.${suffix}/dp/B0D8PTGKSM`,
+      type: 'text',
+    }], input);
+  }
+});
+
 test('Amazon.co.jp 商品網址會簡化為只保留 ASIN 的標準網址', () => {
   const cases = [
     {
@@ -523,8 +551,15 @@ test('Amazon.co.jp 商品網址會簡化為只保留 ASIN 的標準網址', () =
   }
 });
 
-test('Amazon.co.jp 非商品頁與相似 hostname 不得改寫', () => {
+test('Amazon 非商品頁、無效 ASIN、非商城子網域與相似 hostname 不得改寫', () => {
   const inputs = [
+    'https://www.amazon.com/s?k=/dp/B0D8PTGKSM#results',
+    'https://www.amazon.co.uk/title/dp/B0D8PTGKS?th=1',
+    'https://www.amazon.de/gp/product/B0D8PTGKSMX/ref=share',
+    'https://sellercentral.amazon.com/title/dp/B0D8PTGKSM',
+    'https://www.amazon.com.example.org/title/dp/B0D8PTGKSM',
+    'https://www.notamazon.com/title/dp/B0D8PTGKSM',
+    'https://www.amazon.zz/title/dp/B0D8PTGKSM',
     'https://www.amazon.co.jp/s?k=face+powder',
     'https://www.amazon.co.jp/gp/help/customer/display.html',
     'https://www.amazon.co.jp.example.org/title/dp/B09PQSG597/tracking',
