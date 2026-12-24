@@ -21,8 +21,8 @@ const EMPTY_SOURCE_DATA = {
  * 建立 URL 清理腳本需要的最小瀏覽器環境，並觀察 History API 與 GM 儲存副作用。
  *
  * @param {string} initialHref 測試起始網址。
- * @param {{cachedSources?: Record<string, string | null>, cacheTimes?: Record<string, number>, storage?: Map<string, unknown>, replaceFailures?: number, allowRequests?: boolean, supportsUrlChange?: boolean}} [options={}] 遠端快取、更新時間、共用 GM 儲存與瀏覽器能力。
- * @returns {{history: object, href: () => string, pageUrlChange: (url: string) => void, replaceAttempts: () => number, requestedSources: () => string[], requestedUrls: () => string[], gmGetKeys: () => string[], gmSetValues: () => Array<[string, unknown]>, gmDeletedKeys: () => string[], urlParseCount: () => number, historyWasWrapped: () => boolean, respondSource: (sourceId: string, responseText: string, status?: number) => void, failSource: (sourceId: string, failure?: 'error' | 'timeout') => void}} 可操作的測試環境。
+ * @param {{cachedSources?: Record<string, string | null>, cacheTimes?: Record<string, number>, storage?: Map<string, unknown>, replaceFailures?: number, allowRequests?: boolean, supportsUrlChange?: boolean, contentType?: string, loading?: boolean}} [options={}] 遠端快取、更新時間、共用 GM 儲存與瀏覽器環境。
+ * @returns {{history: object, href: () => string, finishLoading: () => void, pageUrlChange: (url: string) => void, replaceAttempts: () => number, requestedSources: () => string[], requestedUrls: () => string[], gmGetKeys: () => string[], gmSetValues: () => Array<[string, unknown]>, gmDeletedKeys: () => string[], urlParseCount: () => number, historyWasWrapped: () => boolean, respondSource: (sourceId: string, responseText: string, status?: number) => void, failSource: (sourceId: string, failure?: 'error' | 'timeout') => void}} 可操作的測試環境。
  * @sideeffect 執行正式 userscript 並記錄 URL、History API、GM 讀取、寫入、刪除與網路請求。
  */
 function createUrlEnvironment(initialHref, options = {}) {
@@ -45,7 +45,9 @@ function createUrlEnvironment(initialHref, options = {}) {
   };
   const pendingRequests = new Map();
 
-  const location = {};
+  const location = {
+    get search() { return new URL(currentHref).search; },
+  };
   Object.defineProperty(location, 'href', {
     get: () => currentHref,
     set: value => { currentHref = new URL(String(value), currentHref).href; },
@@ -90,8 +92,11 @@ function createUrlEnvironment(initialHref, options = {}) {
     },
   };
   const document = {
-    readyState: 'complete',
-    addEventListener() {},
+    contentType: options.contentType || 'text/html',
+    readyState: options.loading ? 'loading' : 'complete',
+    addEventListener(type, listener) {
+      listeners.set(type, listener);
+    },
   };
 
   class CountingURL extends URL {
@@ -143,6 +148,12 @@ function createUrlEnvironment(initialHref, options = {}) {
   return {
     history,
     href: () => currentHref,
+    finishLoading() {
+      document.readyState = 'interactive';
+      listeners.get('DOMContentLoaded')?.();
+      document.readyState = 'complete';
+      listeners.get('load')?.();
+    },
     pageUrlChange(url) {
       updateLocation(url);
       listeners.get('urlchange')?.({ url: currentHref });
@@ -173,6 +184,54 @@ function createUrlEnvironment(initialHref, options = {}) {
     },
   };
 }
+
+test('TI 文件 PDF 本地移除 ts 與 ref_url，保留其他查詢片段和頁碼', () => {
+  const base = 'https://www.ti.com/lit/ds/symlink/ds160pr410.pdf';
+  const env = createUrlEnvironment(`${base}?ts=1798135471631&ref_url=https%253A%252F%252Fwww.google.com%252F`, {
+    cachedSources: { clearurls: null, brave: null, firefox: null },
+    allowRequests: true,
+  });
+  assert.equal(env.href(), base);
+  assert.deepEqual(env.requestedUrls(), []);
+
+  env.pageUrlChange(`${base}?q=a%20b&ref_url=one&ts=1&q=c%2Fd&ts=2&ref_url=two#page=7`);
+  assert.equal(env.href(), `${base}?q=a%20b&q=c%2Fd#page=7`);
+  const other = 'https://ti.com/lit/an/example.PDF';
+  assert.equal(createUrlEnvironment(`${other}?ts=1#page=2`).href(), `${other}#page=2`);
+});
+
+test('原生 PDF 閱讀器在 load 後仍需初始化，緩衝期間不改寫網址，之後保留最新頁碼', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const base = 'https://www.ti.com/lit/ds/symlink/ds160pr410.pdf';
+  const tracked = `${base}?ts=1&ref_url=google`;
+  for (const loading of [true, false]) {
+    const env = createUrlEnvironment(tracked, { contentType: 'application/pdf', loading });
+    if (loading) {
+      t.mock.timers.runAll();
+      assert.equal(env.href(), tracked);
+      env.finishLoading();
+    }
+    env.pageUrlChange(`${tracked}#page=7`);
+    t.mock.timers.tick(0);
+    assert.equal(env.replaceAttempts(), 0);
+    t.mock.timers.runAll();
+    assert.equal(env.href(), `${base}#page=7`);
+    assert.equal(env.replaceAttempts(), 1);
+  }
+});
+
+test('TI 文件規則不清除其他網域、非文件路徑或非 PDF 的同名參數', () => {
+  for (const base of [
+    'https://example.com/lit/ds/file.pdf',
+    'https://noti.com/lit/ds/file.pdf',
+    'https://ti.com.example.com/lit/ds/file.pdf',
+    'https://www.ti.com/product/file.pdf',
+    'https://www.ti.com/lit/ds/file.pdf.html',
+  ]) {
+    const url = `${base}?ts=keep&ref_url=keep`;
+    assert.equal(createUrlEnvironment(url).href(), url);
+  }
+});
 
 test('Given Yahoo 分享追蹤參數，When 啟動與 SPA 導航，Then 本地清除並保留功能參數及網域邊界', () => {
   const base = 'https://tw.news.yahoo.com/%E7%94%B7%E5%A4%A7%E7%94%9F-051229093.html';

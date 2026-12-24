@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         移除 URL 追蹤
 // @namespace    https://chris.taipei
-// @version      0.4.16
+// @version      0.4.17
 // @description  自動移除網址中的追蹤參數，簡化分享連結並保護隱私
 // @author       chris1004tw
 // @match        *://*/*
@@ -28,6 +28,7 @@
     /**
      * @typedef {Object} SiteRule
      * @property {RegExp} hostnamePattern 精確比對解析後 hostname 的規則。
+     * @property {RegExp} [pathnamePattern] 僅在指定路徑套用規則，不含 query 與 hash。
      * @property {Set<string>} params 容易誤殺、僅限該站點移除的查詢參數。
      * @property {RegExp[]} [regexParams] 僅限該站點套用的參數名稱規則。
      * @property {RegExp[]} [except] 不應套用規則的完整 URL 例外。
@@ -107,6 +108,11 @@
     // 特定網域只保留可能承載功能狀態的歧義參數；hostnamePattern 必須錨定結尾以排除 lookalike。
     /** @type {SiteRule[]} */
     const SITE_RULES = [
+        {
+            hostnamePattern: /^(?:[a-z0-9-]+\.)*ti\.com$/i,
+            pathnamePattern: /^\/lit\/.+\.pdf$/i,
+            params: new Set(['ts', 'ref_url'])
+        },
         {
             hostnamePattern: /^(?:[a-z0-9-]+\.)*yahoo\.com$/i,
             params: new Set(['link_source', 'taid'])
@@ -198,16 +204,18 @@
     let lastProcessedHref = null;
     let lastProcessedRuleGeneration = -1;
     let cleaning = false;
+    let waitingForPdfViewer = document.contentType === 'application/pdf' && Boolean(location.search);
 
     /**
      * 判斷解析後 URL 是否符合一條本地站點規則。
      *
      * @param {URL} urlObj 已完成解析的網址物件。
      * @param {SiteRule} rule 待驗證的站點規則。
-     * @returns {boolean} hostname 符合且未命中例外時為 true。
+     * @returns {boolean} 網域與路徑符合且未命中例外時為 true。
      */
     function matchesSiteRule(urlObj, rule) {
         if (!rule.hostnamePattern.test(urlObj.hostname)) return false;
+        if (rule.pathnamePattern && !rule.pathnamePattern.test(urlObj.pathname)) return false;
         return !rule.except?.some(exception => exception.test(urlObj.href));
     }
 
@@ -614,7 +622,7 @@
      * @sideeffect 本地無法清空 query 時初始化遠端來源；需要清理時更新目前網址。
      */
     function cleanCurrentURL() {
-        if (cleaning) return;
+        if (waitingForPdfViewer || cleaning) return;
         const currentHref = location.href;
         if (currentHref === lastProcessedHref && ruleGeneration === lastProcessedRuleGeneration) return;
 
@@ -681,8 +689,18 @@
 
     migrateLegacyRemoteCacheOnce();
 
-    cleanCurrentURL();
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', cleanCurrentURL, { once: true });
+    if (waitingForPdfViewer) {
+        // Chromium 的 PDF 閱讀器在頂層 load 後才綁定原始網址。過早 replaceState 會讓文件空白。
+        const deferCleaning = () => setTimeout(() => {
+            waitingForPdfViewer = false;
+            cleanCurrentURL();
+        }, 1500);
+        if (document.readyState === 'complete') deferCleaning();
+        else window.addEventListener('load', deferCleaning, { once: true });
+    } else {
+        cleanCurrentURL();
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', cleanCurrentURL, { once: true });
+        }
     }
 })();
